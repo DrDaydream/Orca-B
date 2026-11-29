@@ -258,7 +258,7 @@ class Measurements:
             'replicas': replicas,
             'pooled': {name: _distribution(samples) for name, samples in zip(
                 ('release_to_final', 'ingress_to_final', 'release_to_ingress'), pooled)},
-            'aba': self._aba_metrics(start, end),
+            'aba': self._aba_metrics(start, end, end_exclusive=exclusive_cutoff),
         }
         return result
 
@@ -272,7 +272,7 @@ class Measurements:
         This method neither reads files nor modifies the plan or measurements.
         """
         plan = validate_clock_plan(plan)
-        clock_sources, sources, batch_sizes, finals = self._clock_evidence(plan)
+        clock_sources, sources, batch_sizes, finals, ready = self._clock_evidence(plan)
         start, end = plan['start_us'], plan['end_us']
         seconds = (end - start) / 1000000
         release = self._release_metrics(start, end, plan['drain_end_us'],
@@ -288,9 +288,11 @@ class Measurements:
             raise ValueError('Batch bytes are not a whole number of fixed-size transactions')
         replicas = []
         pooled_release_to_final = []
+        window_replicas, window_latencies = [], []
         for replica, all_final in enumerate(finals):
             final = {batch: at for batch, at in all_final.items() if start <= at < end}
             values, selected, missing_release, missing_ingress, invalid = [], 0, 0, 0, 0
+            window_values, window_selected = [], 0
             for source in sources:
                 for ident, batches in source['batches'].items():
                     committed = next((final[batch] for batch in batches if batch in final), None)
@@ -298,6 +300,8 @@ class Measurements:
                         continue
                     selected += 1
                     released, ingress = source['release'].get(ident), source['ingress'].get(ident)
+                    if released is None or released >= start:
+                        window_selected += 1
                     if released is None:
                         missing_release += 1
                     if ingress is None:
@@ -308,7 +312,15 @@ class Measurements:
                         invalid += 1
                         continue
                     values.append(committed - released)
+                    if released >= start:
+                        window_values.append(committed - released)
             pooled_release_to_final.extend(values)
+            window_latencies.extend(window_values)
+            window_replicas.append({
+                'replica': replica, 'replica_log': self.replica_logs[replica],
+                'matched_samples': len(window_values), 'selected_samples': window_selected,
+                'release_to_final': _distribution(window_values),
+            })
             byte_count = sum(batch_sizes[batch] for batch in final)
             complete = (bool(values) and not (missing_release or missing_ingress or invalid)
                         and release['instrumented_source_pairs'] == len(self.sources))
@@ -347,11 +359,31 @@ class Measurements:
             'mean_replica_final_bps': mean(row['final_bps'] for row in replicas) if throughput_complete else None,
             'replicas': replicas,
         }
-        return {'schema': 2, 'run_id': plan['run_id'], 'plan': plan,
+        # Throughput selects completion events. Latency additionally requires
+        # the start of the interval to be inside the same measurement window.
+        window_ready = [batch for batch, at in ready.items() if start <= at < end]
+        ready_bytes = sum(batch_sizes[batch] for batch in window_ready)
+        window_selected = sum(row['selected_samples'] for row in window_replicas)
+        paired = (window_selected == len(window_latencies) and release['status'] == 'available')
+        replica_means = [row['release_to_final']['mean_ms'] for row in window_replicas]
+        window = {
+            'start_us': start, 'end_us': end, 'seconds': seconds,
+            'consensus': {'rule_ready_batches': len(window_ready), 'rule_ready_bytes': ready_bytes,
+                          'tps': ready_bytes / tx_size / seconds, 'bps': ready_bytes / seconds},
+            'end_to_end': {
+                'tps': commit['mean_replica_final_tps'], 'bps': commit['mean_replica_final_bps'],
+                'released_samples': release['released_samples'],
+                'matched_samples': len(window_latencies), 'selected_samples': window_selected,
+                'release_to_final': _distribution(window_latencies) if paired else None,
+                'mean_replica_latency_ms': mean(replica_means) if paired and None not in replica_means else None,
+                'replicas': window_replicas,
+            },
+        }
+        return {'schema': 2, 'run_id': plan['run_id'], 'plan': plan, 'measurement_window': window,
                 'clock_sources': clock_sources, 'release_window': release, 'commit_window': commit}
 
     def _clock_evidence(self, plan):
-        clocks, sources, batch_sizes, finals = [], [], {}, []
+        clocks, sources, batch_sizes, finals, ready = [], [], {}, [], {}
         if not self.sources or not self.final:
             raise ValueError('Clocked measurements require client/worker pairs and primary logs')
         for log in self.client_texts + self.worker_texts + self.primary_texts:
@@ -371,11 +403,13 @@ class Measurements:
                 record = _FINAL_RECORD.fullmatch(message)
                 if record is None:
                     raise ValueError(f'Malformed final commit record for replica {replica}')
-                batch, _, milliseconds, microseconds = record.groups()
+                batch, ready_ms, milliseconds, microseconds = record.groups()
                 stamp = int(microseconds)
                 if stamp // 1000 != int(milliseconds):
                     raise ValueError(f'Inconsistent final commit timestamp for replica {replica}')
                 final[batch] = min(final.get(batch, stamp), stamp)
+                ready_us = int(ready_ms) * 1000
+                ready[batch] = min(ready.get(batch, ready_us), ready_us)
             finals.append(final)
         for source_id, (client, worker, source) in enumerate(zip(
                 self.client_texts, self.worker_texts, self.sources)):
@@ -438,16 +472,18 @@ class Measurements:
                                lateness_us=lateness_us, released_samples=released_samples))
         relevant_batches = {batch for final in finals for batch, stamp in final.items()
                             if stamp < plan['drain_end_us']}
+        relevant_batches.update(batch for batch, stamp in ready.items()
+                                if plan['start_us'] <= stamp < plan['end_us'])
         missing = relevant_batches - batch_sizes.keys()
         if missing:
             raise ValueError(f'Missing batch observation for {len(missing)} final batches: {sorted(missing)[:10]}')
-        return clocks, sources, batch_sizes, finals
+        return clocks, sources, batch_sizes, finals, ready
 
-    def _aba_metrics(self, start, end):
-        return self.aba_metrics(self.aba, self.replica_logs, start, end)
+    def _aba_metrics(self, start, end, *, end_exclusive=False):
+        return self.aba_metrics(self.aba, self.replica_logs, start, end, end_exclusive=end_exclusive)
 
     @staticmethod
-    def aba_metrics(counters, replica_logs, start, end):
+    def aba_metrics(counters, replica_logs, start, end, *, end_exclusive=False):
         if not any(counters):
             return None
         replicas = []
@@ -459,10 +495,11 @@ class Measurements:
                 'sent_bytes': None, 'received_bytes': None,
                 'sent_bytes_per_second': None, 'received_bytes_per_second': None,
             }
+            selected = [s for s in samples if start <= s[0] <= end and not (end_exclusive and s[0] == end)]
+            checked = selected if end_exclusive else samples
             invalid_counter = any(b[1] < a[1] or b[2] < a[2] or b[3] < a[3]
-                                  for a, b in zip(samples, samples[1:]))
-            invalid_clock = any(b[0] < a[0] for a, b in zip(samples, samples[1:]))
-            selected = [s for s in samples if start <= s[0] <= end]
+                                  for a, b in zip(checked, checked[1:]))
+            invalid_clock = any(b[0] < a[0] for a, b in zip(checked, checked[1:]))
             if invalid_counter:
                 row['status'] = 'invalid_counter'
             elif invalid_clock:
@@ -493,6 +530,27 @@ class Measurements:
 def format_clock_metrics(metrics):
     display = lambda value: f'{value:,.3f}' if value is not None else 'N/A'
     plan, commit = metrics['plan'], metrics['commit_window']
+    if 'measurement_window' in metrics:
+        window = metrics['measurement_window']
+        final = window['end_to_end']
+        pooled = final['release_to_final'] or {}
+        lines = [
+            ' + CLOCKED MEASUREMENTS:',
+            f" Run ID: {metrics['run_id']}",
+            f" UTC interval: [{window['start_us']}, {window['end_us']}) us ({window['seconds']:g} s)",
+            f" Consensus TPS: {display(window['consensus']['tps'])} tx/s",
+            f" End-to-end TPS: {display(final['tps'])} tx/s (mean per replica)",
+            f" End-to-end latency: {display(final['mean_replica_latency_ms'])} ms",
+            f" End-to-end latency P50: {display(pooled.get('p50_ms'))} ms",
+            f" End-to-end latency P99: {display(pooled.get('p99_ms'))} ms",
+            f" Releases and final commits inside window: "
+            f"{final['matched_samples']}/{final['selected_samples']} matched observations",
+        ]
+        for row, throughput in zip(final['replicas'], commit['replicas']):
+            lines.append(f" Replica {row['replica']}: {display(throughput['final_tps'])} tx/s, "
+                         f"{display(row['release_to_final']['mean_ms'])} ms, "
+                         f"{row['matched_samples']}/{row['selected_samples']} matched observations")
+        return '\n'.join(lines)
     lines = [
         ' + CLOCKED FINAL COMMIT MEASUREMENTS:',
         f" Run ID: {metrics['run_id']}",

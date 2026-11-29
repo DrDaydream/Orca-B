@@ -1,5 +1,6 @@
 # Copyright(C) Facebook, Inc. and its affiliates.
 from datetime import datetime
+from functools import partial
 from glob import glob
 import json
 from math import ceil, isfinite
@@ -10,9 +11,10 @@ from re import findall, search
 from statistics import mean
 
 from benchmark.utils import Print
+from benchmark.aba_window import aba_window
 from benchmark.adversary import MODES, crash_population
-from benchmark.measurements import (Measurements, aba_counter_samples, format_measurements,
-                                    format_clock_metrics, validate_clock_plan)
+from benchmark.measurements import (Measurements, _distribution, _unix_us, aba_counter_samples,
+                                    format_clock_metrics, format_measurements, validate_clock_plan)
 
 
 class ParseError(Exception):
@@ -80,10 +82,11 @@ class LogParser:
         # Parse the primaries logs.
         try:
             with Pool() as p:
-                results = p.map(self._parse_primaries, primaries)
+                results = p.map(partial(self._parse_primaries, include_rule_events=True), primaries)
         except (ValueError, IndexError, AttributeError) as e:
             raise ParseError(f'Failed to parse nodes\' logs: {e}')
-        proposals, commits, final_commits, header_proposals, header_commits, leader_ready, rule_orders, commit_rules, aba_durations, self.configs, primary_ips = zip(*results)
+        (proposals, commits, final_commits, header_proposals, header_commits, leader_ready,
+         rule_orders, commit_rules, aba_durations, self.configs, primary_ips, rule_events) = zip(*results)
         self.proposals = self._merge_results([x.items() for x in proposals])
         # Keep proposal origins as transaction metadata, but only included
         # replicas may supply commit observations or rule/ABA statistics.
@@ -96,6 +99,7 @@ class LogParser:
         self.leader_ready = self._merge_results([x.items() for x in included(leader_ready)])
         self.rule_orders = self._merge_results([x.items() for x in included(rule_orders)])
         self.commit_rules = self._merge_commit_rules(included(commit_rules))
+        self.rule_events = included(rule_events)
         # Keep every completed node-instance sample. Unfinished ABA instances
         # have no duration log and are intentionally excluded.
         self.aba_durations = [duration for values in included(aba_durations) for duration in values]
@@ -175,7 +179,8 @@ class LogParser:
             silent = Measurements.aba_metrics(
                 self.excluded_aba_counters.values(),
                 [f'primary-{i}.log' for i in self.excluded_aba_counters],
-                release['window_start_us'], release['window_end_us'])
+                release['window_start_us'], release['window_end_us'],
+                end_exclusive=release['window_basis'] == 'planned_release_window')
             if silent is None or not silent['all_replicas_available']:
                 return None, None
             total += silent['sum_replica_sent_bytes_per_second']
@@ -192,11 +197,28 @@ class LogParser:
             raise ParseError('Requested clock plan does not match the saved measurement window')
         try:
             metrics = self.measurements.clock_metrics(plan)
+            window = metrics['measurement_window']
+            start, end = window['start_us'], window['end_us']
+            window['aba'] = aba_window(self.measurements.primary_texts, self.included_primary_ids, start, end)
         except ValueError as error:
             raise ParseError(f'Invalid clock measurements: {error}') from error
+        bounds = (start / 1_000_000, end / 1_000_000)
+        window['consensus']['proposal_to_ready'] = _distribution(
+            round(seconds * 1_000_000) for seconds in self._consensus_latency_samples(*bounds))
+        window['header_latency_seconds'] = dict(zip(
+            ('leader', 'non_leader', 'all', 'leader_interval', 'non_leader_rule_order'),
+            self._header_latency_stats(*bounds)))
+        rules = self._merge_commit_rules([
+            {leader: outcome for at, leader, outcome in events if start <= at < end}
+            for events in self.rule_events
+        ])
+        leaders, blocks = self._commit_rule_ratios(rules)
+        window['rule_leader_percent'] = dict(zip(('rule_1', 'rule_2', 'rule_3_commit', 'rule_3_skip'), leaders))
+        window['rule_block_percent'] = dict(zip(('rule_1', 'rule_2', 'rule_3'), blocks))
         self._measurement_population(metrics['release_window'])
-        for row, ident in zip(metrics['commit_window']['replicas'], self.included_primary_ids):
-            row['replica'] = ident
+        for cohort in (metrics['commit_window'], window['end_to_end']):
+            for row, ident in zip(cohort['replicas'], self.included_primary_ids):
+                row['replica'] = ident
         for key in ('included_primary_ids', 'excluded_primary_ids', 'crashed_primary_ids'):
             metrics[key] = getattr(self, key)
         return metrics
@@ -248,7 +270,7 @@ class LogParser:
 
         return size, rate, start, misses, samples
 
-    def _parse_primaries(self, log):
+    def _parse_primaries(self, log, *, include_rule_events=False):
         if search(r'(?:panicked|Error|ERROR)', log) is not None:
             raise ParseError('Primary(s) panicked')
 
@@ -318,6 +340,8 @@ class LogParser:
                 int(round): (int(rule), outcome, int(blocks))
                 for round, _, rule, outcome, blocks, _, _, _ in outcomes
             }
+            rule_events = [(int(at) * 1000, int(r), (int(rule), outcome, int(blocks)))
+                           for r, _, rule, outcome, blocks, _, at, _ in outcomes]
         else:
             # Preserve compatibility with logs generated before leader
             # summaries combined rule outcomes and ordering samples.
@@ -328,14 +352,19 @@ class LogParser:
                 [[(d, self._to_posix(t)) for t, d in tmp]]
             )
             tmp = findall(
-                r'Commit rule stats leader (\S+) rule ([123]) '
+                r'(?m)^([^\n]*?)Commit rule stats leader (\S+) rule ([123]) '
                 r'outcome (commit|skip) blocks (\d+)',
                 log,
             )
             commit_rules = {
                 leader: (int(rule), outcome, int(blocks))
-                for leader, rule, outcome, blocks in tmp
+                for _, leader, rule, outcome, blocks in tmp
             }
+            rule_events = []
+            for prefix, leader, rule, outcome, blocks in tmp:
+                at = _unix_us(prefix)
+                if at is not None:
+                    rule_events.append((at, leader, (int(rule), outcome, int(blocks))))
         aba_durations = [int(value) for value in findall(r'ABA duration round \d+ ms (\d+)', log)]
 
         configs = {
@@ -364,7 +393,9 @@ class LogParser:
 
         ip = search(r'booted on (?:/ip4/)?(\d+(?:\.\d+){3})', log).group(1)
         
-        return proposals, commits, final_commits, header_proposals, header_commits, leader_ready, rule_orders, commit_rules, aba_durations, configs, ip
+        parsed = (proposals, commits, final_commits, header_proposals, header_commits, leader_ready,
+                  rule_orders, commit_rules, aba_durations, configs, ip)
+        return (*parsed, rule_events) if include_rule_events else parsed
 
     def _parse_workers(self, log):
         if search(r'(?:panic|Error|ERROR)', log) is not None:
@@ -405,11 +436,13 @@ class LogParser:
         tps = bps / self.size[0] if len(set(self.size)) == 1 and self.size[0] > 0 else None
         return tps, bps, duration
 
-    def _consensus_latency_samples(self):
+    def _consensus_latency_samples(self, start=float('-inf'), end=float('inf')):
         # One proposal-to-rule-ready observation per distinct committed batch.
-        if self.commits.keys() - self.proposals.keys():
+        commits = {d: t for d, t in self.commits.items() if start <= t < end}
+        if commits.keys() - self.proposals.keys():
             return []
-        samples = [ready - self.proposals[digest] for digest, ready in self.commits.items()]
+        samples = [ready - self.proposals[digest] for digest, ready in commits.items()
+                   if start <= self.proposals[digest] < end]
         return samples if all(delay >= 0 for delay in samples) else []
 
     def _consensus_latency(self):
@@ -524,44 +557,47 @@ class LogParser:
             f" Samples unfinished at cutoff: {metrics['sample_unfinished']}\n"
         )
 
-    def _header_latency_stats(self):
+    def _header_latency_stats(self, start=float('-inf'), end=float('inf')):
         non_leaders, all_headers, leader_times = [], [], []
         for digest, (committed, is_leader) in self.header_commits.items():
-            if digest not in self.header_proposals:
+            if digest not in self.header_proposals or not start <= committed < end:
+                continue
+            if is_leader:
+                leader_times.append(committed)
+            if not start <= self.header_proposals[digest] < end:
                 continue
             latency = committed - self.header_proposals[digest]
             all_headers.append(latency)
             if not is_leader:
                 non_leaders.append(latency)
-            if is_leader:
-                leader_times.append(committed)
         leaders = [
             ready - self.header_proposals[digest]
             for digest, ready in self.leader_ready.items()
-            if digest in self.header_proposals
+            if start <= ready < end and digest in self.header_proposals
+            and start <= self.header_proposals[digest] < end
         ]
-        rule_order = [t - self.header_proposals[d] for d, t in self.rule_orders.items() if d in self.header_proposals]
+        rule_order = [t - self.header_proposals[d] for d, t in self.rule_orders.items()
+                      if start <= t < end and d in self.header_proposals and start <= self.header_proposals[d] < end]
         leader_times.sort()
         intervals = [b - a for a, b in zip(leader_times, leader_times[1:])]
         avg = lambda values: mean(values) if values and min(values) >= 0 else None
         return avg(leaders), avg(non_leaders), avg(all_headers), avg(intervals), avg(rule_order)
 
-    def _commit_rule_ratios(self):
-        leader_total = len(self.commit_rules)
-        block_total = sum(value[2] for value in self.commit_rules.values())
+    def _commit_rule_ratios(self, rules=None):
+        rules = self.commit_rules if rules is None else rules
+        leader_total = len(rules)
+        block_total = sum(value[2] for value in rules.values())
         categories = ((1, None), (2, None), (3, 'commit'), (3, 'skip'))
         leader_ratios, block_ratios = [], []
         for rule, outcome in categories:
             matches = lambda value: value[0] == rule and (outcome is None or value[1] == outcome)
-            leaders = sum(matches(value) for value in self.commit_rules.values())
-            blocks = sum(value[2] for value in self.commit_rules.values() if matches(value))
+            leaders = sum(matches(value) for value in rules.values())
+            blocks = sum(value[2] for value in rules.values() if matches(value))
             leader_ratios.append(100 * leaders / leader_total if leader_total else None)
             block_ratios.append(100 * blocks / block_total if block_total else None)
         return leader_ratios, block_ratios
 
     def result(self):
-        from benchmark.measurements import _distribution
-
         def display(value, digits=3):
             return f'{value:,.{digits}f}' if value is not None else 'N/A'
 
@@ -570,36 +606,61 @@ class LogParser:
                 return 'unknown'
             return ','.join(map(str, values)) or 'none'
 
-        consensus = _distribution(round(seconds * 1_000_000)
-                                  for seconds in self._consensus_latency_samples())
-        consensus_tps, consensus_bps, _ = self._consensus_throughput()
         clock_lines = []
+        aba_lines = []
         if self.measurement_plan is None:
+            consensus = _distribution(round(seconds * 1_000_000)
+                                      for seconds in self._consensus_latency_samples())
+            consensus_tps, consensus_bps, _ = self._consensus_throughput()
+            headers = self._header_latency_stats()
+            rule_leaders, rule_blocks = self._commit_rule_ratios()
+            aba_times = [fn(self.aba_durations) if self.aba_durations else None for fn in (mean, max, min)]
             release = self.measurement_metrics()
             e2e_tps, e2e_bps, duration = self._end_to_end_throughput()
             e2e = release['pooled']['release_to_final']
             e2e_mean, e2e_p50, e2e_p99 = e2e['mean_ms'], e2e['p50_ms'], e2e['p99_ms']
         else:
             clock = self.clock_metrics()
-            release, commit = clock['release_window'], clock['commit_window']
-            e2e_tps, e2e_bps = commit['mean_replica_final_tps'], commit['mean_replica_final_bps']
-            duration = commit['window_seconds']
-            e2e_mean = commit['mean_replica_release_to_final_ms']
-            e2e = commit['pooled_release_to_final']
+            release, window = clock['release_window'], clock['measurement_window']
+            rule_ready, final, aba = window['consensus'], window['end_to_end'], window['aba']
+            consensus_tps, consensus_bps = rule_ready['tps'], rule_ready['bps']
+            consensus = rule_ready['proposal_to_ready']
+            e2e_tps, e2e_bps, duration = final['tps'], final['bps'], window['seconds']
+            e2e_mean = final['mean_replica_latency_ms']
+            e2e = final['release_to_final']
             e2e_p50 = e2e['p50_ms'] if e2e is not None else None
             e2e_p99 = e2e['p99_ms'] if e2e is not None else None
+            headers = window['header_latency_seconds'].values()
+            rule_leaders = window['rule_leader_percent'].values()
+            rule_blocks = list(window['rule_block_percent'].values())
+            aba_dist = aba['duration']
+            aba_times = [aba_dist[key] for key in ('mean_ms', 'max_ms', 'min_ms')]
+            aba_lines = [
+                f" ABA starts: {display(aba['starts'], 0)}",
+                f" ABA local inputs: {display(aba['local_inputs'], 0)}",
+                f" ABA decisions: {display(aba['decisions'], 0)} replica-rounds, "
+                f"{display(aba['distinct_decided_rounds'], 0)} distinct rounds",
+                f" ABA starts and decisions in window: {display(aba['started_and_decided'], 0)}",
+                f" ABA carry-in decisions: {display(aba['carry_in_decisions'], 0)}",
+                f" ABA decisions with uncertain start: {display(aba['ambiguous_start_decisions'], 0)}",
+                f" ABA started and still open at cutoff: {display(aba['started_without_decision_by_end'], 0)}",
+                f" ABA duration P50: {display(aba_dist['p50_ms'], 0)} ms",
+                f" ABA duration P99: {display(aba_dist['p99_ms'], 0)} ms",
+            ]
+            if aba['local_input_to_decision'] is not None:
+                inputs = aba['local_input_to_decision']
+                aba_lines.append(f" ABA local input to decision: {inputs['count']} paired, "
+                                 f"P50 {display(inputs['p50_ms'])} ms, P99 {display(inputs['p99_ms'])} ms")
             plan = clock['plan']
             clock_lines = [
                 f" Run ID: {clock['run_id']}",
-                f" Clocked measurement window: {duration:.3f} s; "
-                f"fixed drain {(plan['drain_end_us'] - plan['end_us']) / 1_000_000:.3f} s",
-                f" E2E evidence: {commit['status']} "
-                f"({commit['matched_samples']}/{commit['selected_samples']} matched samples)",
+                f" Clocked measurement window: {duration:.3f} s [{plan['start_us']}, {plan['end_us']}) UTC us",
+                " Consensus TPS uses distinct rule-ready batches. E2E TPS averages replica final commits.",
+                f" E2E releases and final commits inside window: "
+                f"{final['matched_samples']}/{final['selected_samples']} matched observations",
             ]
 
         config = self.configs[0]
-        headers = self._header_latency_stats()
-        rule_leaders, rule_blocks = self._commit_rule_ratios()
         lines = [
             '', '-----------------------------------------', ' SUMMARY:',
             '-----------------------------------------', ' + CONFIG:',
@@ -639,9 +700,9 @@ class LogParser:
             lines.append(f' {label} ratio: {display(percentage, 2)}%')
         for rule, percentage in enumerate(rule_blocks[:3], start=1):
             lines.append(f' Rule {rule} block ratio: {display(percentage, 2)}%')
-        for label, reducer in (('average', mean), ('maximum', max), ('minimum', min)):
-            duration_ms = reducer(self.aba_durations) if self.aba_durations else None
+        for label, duration_ms in zip(('average', 'maximum', 'minimum'), aba_times):
             lines.append(f' ABA {label} duration: {display(duration_ms, 0)} ms')
+        lines.extend(aba_lines)
         traffic = release['aba_committee']
         for label, prefix in (('ABA mean send rate per committee node', 'mean'),
                               ('ABA total send rate', 'total')):

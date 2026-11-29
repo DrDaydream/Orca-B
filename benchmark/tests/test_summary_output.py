@@ -31,7 +31,7 @@ class SummaryOutputTests(unittest.TestCase):
                            'batchB=': (6 + ident) * 1_000_000})
             if include_proposals and ident == 0:
                 for batch in ('batchA=', 'batchB='):
-                    log += line(EPOCH_US + 500_000, f'Created B1(author) -> {batch}')
+                    log += line(EPOCH_US + 2_500_000, f'Created B1(author) -> {batch}')
             (self.root / f'primary-{ident}.log').write_text(log)
 
     def summary(self):
@@ -64,9 +64,9 @@ class SummaryOutputTests(unittest.TestCase):
         report = self.summary()
         for expected in (' + CONFIG:', 'Adversary mode: A0 (none)', 'Byzantine authority IDs: []',
                          'Execution time: 6 s', 'Header size: 1,000 B',
-                         ' + RESULTS:', 'Consensus latency: 4,500.000 ms',
-                         'Consensus latency P50: 3,500.000 ms',
-                         'Consensus latency P99: 5,500.000 ms',
+                         ' + RESULTS:', 'Consensus latency: 2,500.000 ms',
+                         'Consensus latency P50: 1,500.000 ms',
+                         'Consensus latency P99: 3,500.000 ms',
                          'Rule 3 skip leader ratio:', 'End-to-end TPS: 0.500 tx/s',
                          'End-to-end latency: 3,500.000 ms',
                          'End-to-end latency P50: 3,000.000 ms',

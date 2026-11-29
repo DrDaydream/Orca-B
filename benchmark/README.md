@@ -8,11 +8,21 @@ and report final ordered commits in the same fixed measurement window.
 
 This branch now defaults to an acknowledged common UTC plan for both local and
 remote runs. Use `--warmup` and `--drain` around the fixed measurement duration.
-The final-ordered comparison and `logs/comparison.json` measure original client
-release to final ordered commit across all active replicas, with unfinished
-samples visible in the companion release cohort. See
-[A1_ACCEPTANCE.md](A1_ACCEPTANCE.md) for this measurement contract and the
-separate EC2 acceptance matrix; older comparison notes describe legacy timing.
+For a clocked run, the terminal summary and the JSON `measurement_window` use
+`[start_us, end_us)` from the saved plan. Consensus TPS counts transactions in
+distinct batches at their earliest recorded rule-ready time. E2E TPS averages
+per-replica final commits. Both divide by the full planned duration, including idle
+time. Latencies require both endpoints in the window. E2E P50 and P99 pool
+paired client releases and replica final commits and use nearest ranks.
+The JSON also retains `release_window` and `commit_window` for existing analyses.
+
+ABA counts identify an instance by replica and leader round. Benchmark nodes
+record instance creation, first local input and decision separately. The main
+duration distribution includes instances created and decided within the window.
+Decisions on instances already open at the start count as carry-in. Older logs
+record only the decision and elapsed whole milliseconds. For those logs the
+parser estimates creation time, reports starts straddling the boundary as
+ambiguous, and leaves total starts, open instances and local input counts unavailable.
 
 When running benchmarks, the codebase is automatically compiled with the feature flag `benchmark`. This enables the node to print some special log entries that are then read by the python scripts and used to compute performance. These special log entries are clearly indicated with comments in the code: make sure to not alter them (otherwise the benchmark scripts will fail to interpret the logs).
 

@@ -725,6 +725,8 @@ impl Consensus {
     }
 
     async fn run(&mut self) {
+        #[cfg(feature = "benchmark")]
+        info!("Benchmark ABA lifecycle version 1");
         // The consensus state (everything else is immutable).
         let mut state = State::new(self.genesis.clone());
         state.admission.validity = self.committee.validity_threshold();
@@ -996,6 +998,8 @@ impl Consensus {
             .aba_started_at
             .entry(leader_round)
             .or_insert_with(Instant::now);
+        #[cfg(feature = "benchmark")]
+        info!("Benchmark ABA started round {}", leader_round);
         if let Some(buffered) = state.buffered_aba.remove(&leader_round) {
             for (sender, message) in buffered {
                 self.process_aba_message(sender, message, state).await;
@@ -1094,6 +1098,11 @@ impl Consensus {
             return;
         }
         debug!("ABA instance {} receives input {:?}", leader_round, value);
+        #[cfg(feature = "benchmark")]
+        info!(
+            "Benchmark ABA local input round {} value {:?}",
+            leader_round, value
+        );
         let actions = aba.propose(value);
         self.handle_aba_actions(leader_round, actions, state).await;
     }
