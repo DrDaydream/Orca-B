@@ -10,6 +10,7 @@ use tokio::sync::mpsc::Sender;
 /// Checks local worker receipts and delegates missing batches to the HeaderWaiter.
 #[derive(Clone)]
 pub struct Synchronizer {
+    pub(crate) edges: crate::edge_metadata::EdgeMetadata,
     name: PublicKey,
     store: Store,
     tx_header_waiter: Sender<WaiterMessage>,
@@ -18,6 +19,7 @@ pub struct Synchronizer {
 impl Synchronizer {
     pub fn new(name: PublicKey, store: Store, tx_header_waiter: Sender<WaiterMessage>) -> Self {
         Self {
+            edges: Default::default(),
             name,
             store,
             tx_header_waiter,
@@ -56,8 +58,13 @@ impl Synchronizer {
             return Ok(false);
         }
 
+        let wait = if self.edges.recovery_requested(&header.block_digest()) {
+            WaiterMessage::SyncRecoveryBatches(missing, header.clone())
+        } else {
+            WaiterMessage::SyncBatches(missing, header.clone())
+        };
         self.tx_header_waiter
-            .send(WaiterMessage::SyncBatches(missing, header.clone()))
+            .send(wait)
             .await
             .expect("Failed to send sync batch request");
         Ok(true)

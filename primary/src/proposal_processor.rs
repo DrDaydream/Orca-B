@@ -59,8 +59,12 @@ impl Drop for ProposalGuard {
 
 pub(crate) type QueuedProposal = (Header, ProposalGuard);
 
-/// Authenticated header whose payload checks passed and whose Store write is queued.
-pub(crate) struct StoredProposalHeader(Header, Option<ProposalGuard>);
+/// Metadata-only arrivals can satisfy other proposals' edge checks while their
+/// worker receipts are pending. Only stored proposals can enter GRBC.
+pub(crate) enum StoredProposalHeader {
+    Stored(Header, Option<ProposalGuard>),
+    Metadata(Header),
+}
 
 impl StoredProposalHeader {
     pub(super) async fn store(
@@ -68,12 +72,18 @@ impl StoredProposalHeader {
         header: Header,
         guard: Option<ProposalGuard>,
     ) -> DagResult<Self> {
-        Ok(Self(store_verified_proposal(store, header).await?, guard))
+        Ok(Self::Stored(
+            store_verified_proposal(store, header).await?,
+            guard,
+        ))
     }
 
+    #[cfg(test)]
     pub(crate) fn into_header(self) -> Header {
-        let Self(header, _guard) = self;
-        header
+        match self {
+            Self::Stored(header, _guard) => header,
+            Self::Metadata(_) => panic!("Expected a stored proposal"),
+        }
     }
 }
 
@@ -104,9 +114,9 @@ pub(crate) async fn prepare_proposal(
     let header = proposal.header;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut sync = Synchronizer::new(PublicKey::default(), store.clone(), tx);
-    match prepare_remote_header(header, &committee, &mut sync, store, in_flight).await? {
-        Some(header) => Ok(header),
-        None => match rx.try_recv().unwrap() {
+    match prepare_remote_header(header, &committee, &mut sync, store, in_flight, false).await? {
+        stored @ StoredProposalHeader::Stored(..) => Ok(stored),
+        StoredProposalHeader::Metadata(_) => match rx.try_recv().unwrap() {
             crate::header_waiter::WaiterMessage::SyncBatches(missing, _) => {
                 Err(DagError::MissingBatch(missing.into_keys().next().unwrap()))
             }
@@ -122,14 +132,13 @@ pub(crate) async fn prepare_remote_header(
     synchronizer: &mut Synchronizer,
     store: &mut Store,
     guard: Option<ProposalGuard>,
-) -> DagResult<Option<StoredProposalHeader>> {
+    recovery_only: bool,
+) -> DagResult<StoredProposalHeader> {
     header.verify(committee)?;
-    if synchronizer.missing_payload(&header).await? {
-        return Ok(None);
+    if !recovery_only && synchronizer.missing_payload(&header).await? {
+        return Ok(StoredProposalHeader::Metadata(header));
     }
-    Ok(Some(
-        StoredProposalHeader::store(store, header, guard).await?,
-    ))
+    StoredProposalHeader::store(store, header, guard).await
 }
 
 /// The reliable sender takes ownership on its first successful enqueue. Poll
@@ -271,39 +280,53 @@ pub(crate) fn spawn_proposal_processors(
         let mut delivered = HashSet::new();
         let mut delivery_order = VecDeque::new();
         while let Some((header, guard)) = rx_remote.recv().await {
-            if header.round
+            let digest = &guard.digest;
+            let recovery = synchronizer.edges.recovery_requested(digest);
+            let old = header.round
                 < remote_round
                     .load(Ordering::Relaxed)
-                    .saturating_sub(gc_depth)
-                || delivered.contains(&header.id)
+                    .saturating_sub(gc_depth);
+            if old && !recovery {
+                if synchronizer.edges.requested(digest) && header.verify(&remote_committee).is_ok()
+                {
+                    remote_tx
+                        .send(StoredProposalHeader::Metadata(header))
+                        .await
+                        .expect("Core stopped");
+                }
+                continue;
+            }
+            if delivered.contains(&header.id) && !recovery && !synchronizer.edges.requested(digest)
             {
                 continue;
             }
             report(
                 async {
                     let id = header.id.clone();
-                    let stored = match prepare_remote_header(
+                    let stored = prepare_remote_header(
                         header,
                         &remote_committee,
                         &mut synchronizer,
                         &mut remote_store,
                         Some(guard),
+                        old && recovery,
                     )
-                    .await?
-                    {
-                        Some(stored) => stored,
-                        None => return Ok(()),
-                    };
+                    .await?;
+                    let payload_ready = matches!(stored, StoredProposalHeader::Stored(..));
                     remote_tx
                         .send(stored)
                         .await
                         .expect("Failed to deliver stored proposal");
+                    if !payload_ready {
+                        return Ok(());
+                    }
                     // Both the header write and delivery to Core are now queued.
                     // Cache hits discard the incoming copy without applying it.
-                    delivered.insert(id.clone());
-                    delivery_order.push_back(id);
-                    if delivery_order.len() > capacity {
-                        delivered.remove(&delivery_order.pop_front().unwrap());
+                    if delivered.insert(id.clone()) {
+                        delivery_order.push_back(id);
+                        if delivery_order.len() > capacity {
+                            delivered.remove(&delivery_order.pop_front().unwrap());
+                        }
                     }
                     Ok(())
                 }

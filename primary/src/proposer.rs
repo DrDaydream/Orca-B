@@ -239,13 +239,14 @@ impl Proposer {
 
             tokio::select! {
                 Some((parents, weak_edges, virtual_edges, round)) = self.rx_core.recv() => {
-                    if round < self.round {
+                    let next = round + 1;
+                    if next < self.round || (next == self.round && self.last_parents.is_empty()) {
                         continue;
                     }
-
-                    // Advance to the next round.
-                    self.enter_round(round + 1).await;
-                    debug!("Dag moved to round {}", self.round);
+                    if next > self.round {
+                        self.enter_round(next).await;
+                        debug!("Dag moved to round {}", self.round);
+                    }
 
                     // Signal that we have enough parent certificates to propose a new header.
                     self.last_parents = parents;

@@ -28,6 +28,7 @@ const TIMER_RESOLUTION: u64 = 1_000;
 #[derive(Debug)]
 pub enum WaiterMessage {
     SyncBatches(HashMap<Digest, WorkerId>, Header),
+    SyncRecoveryBatches(HashMap<Digest, WorkerId>, Header),
     // Local completion records for strong/weak edges, proposal markers for virtual edges.
     // Retained for repair regression tests; the no-wait Core never queues it.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -218,7 +219,7 @@ pub struct HeaderWaiter {
     batch_requests: HashMap<(Digest, WorkerId), Round>,
     /// List of digests (either certificates, headers or tx batch) that are waiting
     /// to be processed. Their processing will resume when we get all their dependencies.
-    pending: HashMap<Digest, (Round, PublicKey, Sender<()>)>,
+    pending: HashMap<Digest, (Round, PublicKey, Sender<()>, bool)>,
 }
 
 impl HeaderWaiter {
@@ -336,15 +337,18 @@ impl HeaderWaiter {
         loop {
             tokio::select! {
                 Some(message) = self.rx_synchronizer.recv() => {
+                    let recovery = matches!(&message, WaiterMessage::SyncRecoveryBatches(..));
                     match message {
-                        WaiterMessage::SyncBatches(missing, header) => {
+                        WaiterMessage::SyncBatches(missing, header) | WaiterMessage::SyncRecoveryBatches(missing, header) => {
                             debug!("Synching the payload of {}", header);
                             let header_id = header.id.clone();
                             let round = header.round;
                             let author = header.author;
 
                             // Ensure we sync only once per header.
-                            if round < self.gc_round || self.pending.contains_key(&header_id) {
+                            if (round < self.gc_round && !recovery)
+                                || self.pending.contains_key(&header_id)
+                            {
                                 continue;
                             }
                             if missing.values().any(|worker_id| self.committee.worker(&self.name, worker_id).is_err()) {
@@ -352,7 +356,7 @@ impl HeaderWaiter {
                                 continue;
                             }
                             // Bound outstanding waits from one author, including conflicting signed headers.
-                            if self.pending.values().filter(|(_, origin, _)| origin == &author).count()
+                            if self.pending.values().filter(|(_, origin, _, _)| origin == &author).count()
                                 >= self.gc_depth.saturating_add(1).saturating_mul(2) as usize {
                                 continue;
                             }
@@ -365,7 +369,7 @@ impl HeaderWaiter {
                                 })
                                 .collect();
                             let (tx_cancel, rx_cancel) = channel(1);
-                            self.pending.insert(header_id, (round, author, tx_cancel));
+                            self.pending.insert(header_id, (round, author, tx_cancel, recovery));
                             let fut = Self::waiter(wait_for, header, rx_cancel);
                             waiting.push(fut);
 
@@ -417,7 +421,7 @@ impl HeaderWaiter {
                                     (crate::messages::proposal_header_key(x), self.store.clone())))
                                 .collect();
                             let (tx_cancel, rx_cancel) = channel(1);
-                            self.pending.insert(header_id, (round, author, tx_cancel));
+                            self.pending.insert(header_id, (round, author, tx_cancel, false));
                             let fut = Self::waiter(wait_for, header, rx_cancel);
                             waiting.push(fut);
 
@@ -523,12 +527,13 @@ impl HeaderWaiter {
             if gc_round > self.gc_round {
                 self.gc_round = gc_round;
 
-                for (r, _, handler) in self.pending.values() {
-                    if r < &gc_round {
+                for (r, _, handler, recovery) in self.pending.values() {
+                    if r < &gc_round && !recovery {
                         let _ = handler.send(()).await;
                     }
                 }
-                self.pending.retain(|_, (r, _, _)| *r >= gc_round);
+                self.pending
+                    .retain(|_, (r, _, _, recovery)| *r >= gc_round || *recovery);
                 self.batch_requests.retain(|_, r| *r >= gc_round);
                 self.parent_requests.retain(|_, (r, _)| *r > gc_round);
                 self.virtual_requests.retain(|_, (r, _)| *r > gc_round);

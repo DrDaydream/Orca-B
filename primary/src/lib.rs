@@ -5,6 +5,7 @@ mod aba_spool;
 pub mod adversary;
 mod aggregators;
 mod core;
+mod edge_metadata;
 mod garbage_collector;
 mod header_waiter;
 mod helper;
@@ -23,7 +24,8 @@ mod vote_sender;
 mod common;
 
 pub use crate::messages::{
-    AbaMessage, AbaMessageKind, BinaryValue, Certificate, ConsensusCommand, ConsensusMessage,
-    ConsensusNetworkMessage, GrbcPhase, GrbcVote, GrbcVoteBatch, Header, Proposal,
+    AbaMessage, AbaMessageKind, AbaPhase, BinaryValue, Certificate, ConsensusCommand,
+    ConsensusMessage, ConsensusNetworkMessage, GrbcPhase, GrbcVote, GrbcVoteBatch, Header,
+    LockRule, LockWitness, Proposal,
 };
 pub use crate::primary::{Primary, PrimaryWorkerMessage, Round, WorkerPrimaryMessage};

@@ -42,11 +42,40 @@ impl From<BinaryValue> for bool {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum LockRule {
+    GoodObserved,
+    GoodAccepted,
+    DeferredObserved,
+    DeferredAccepted,
+    DeferredVirtual,
+    StrongLock,
+    VirtualLock,
+}
+
+/// References to authenticated GRBC headers. A two-hop vote names the
+/// intermediate strong parent as well, so missing evidence can be fetched.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LockWitness {
+    pub leader: Digest,
+    pub rule: LockRule,
+    pub paths: Vec<(Digest, Option<Digest>)>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum AbaPhase {
+    BVal,
+    Aux,
+    Decide,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AbaMessageKind {
     BVal(BinaryValue),
     Aux(BinaryValue),
     /// Sent after local decision; receivers require f+1 authenticated votes.
     Decide(BinaryValue),
+    /// Value-one traffic carries independently checkable external validity.
+    Locked(AbaPhase, LockWitness),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -410,6 +439,9 @@ pub enum ConsensusMessage {
     /// Complete author-signed data observed before DAG dependency validation or
     /// local GRBC delivery, for the experimental early commit/traversal path.
     Observed(Header),
+    /// Signed history recovered by exact digest for ancestry or active ABA
+    /// evidence. Recovery never creates a local GRBC instance or vote.
+    Recovered(Header),
     GradeOne(Certificate),
     GradeTwo(Certificate),
     Aba(PublicKey, Vec<u8>),
@@ -418,6 +450,10 @@ pub enum ConsensusMessage {
 
 #[derive(Debug)]
 pub enum ConsensusCommand {
+    /// Blocks admitted with complete causal history, in parent-first order.
+    Accepted(Vec<Certificate>),
+    /// Request the signed headers and local GRBC votes for exact block digests.
+    FetchBlocks(Round, Vec<Digest>),
     /// Actual local commit output: Core completes dependencies before GC.
     Cleanup(Certificate),
     /// A leader and the causal history committed with it, in output order.

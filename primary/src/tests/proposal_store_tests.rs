@@ -370,7 +370,7 @@ async fn old_signed_metadata_can_serve_repair_but_is_not_worker_availability() {
     let mut sync = Synchronizer::new(keys()[0].0, storage, tx);
     assert!(sync.missing_payload(&p.header).await.unwrap());
     assert!(
-        matches!(pending.recv().await.unwrap(), crate::header_waiter::WaiterMessage::SyncBatches(missing, _)
+        matches!(pending.recv().await.unwrap(), crate::header_waiter::WaiterMessage::SyncBatches(missing, ..)
         if missing == p.header.payload.into_iter().collect())
     );
 }

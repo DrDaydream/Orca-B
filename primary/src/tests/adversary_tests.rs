@@ -334,22 +334,35 @@ async fn only_a5_delays_signed_aba_envelopes_using_the_instance_round() {
     .await;
     envelope.verify(&committee()).unwrap();
     let wire = Bytes::from(bincode::serialize(&envelope).unwrap());
-    assert!(matches!(policy.delivery(address, &wire), Delivery::Send),
-            "A3 must deliver ABA normally, including from a Byzantine sender");
-    for kind in [AbaMessageKind::BVal(BinaryValue::One),
-                 AbaMessageKind::Aux(BinaryValue::Zero),
-                 AbaMessageKind::Decide(BinaryValue::One)] {
-        let messages = vec![AbaMessage { instance: 7, round: 2, kind }];
+    assert!(
+        matches!(policy.delivery(address, &wire), Delivery::Send),
+        "A3 must deliver ABA normally, including from a Byzantine sender"
+    );
+    for kind in [
+        AbaMessageKind::BVal(BinaryValue::One),
+        AbaMessageKind::Aux(BinaryValue::Zero),
+        AbaMessageKind::Decide(BinaryValue::One),
+    ] {
+        let messages = vec![AbaMessage {
+            instance: 7,
+            round: 2,
+            kind,
+        }];
         let batches = vec![bincode::serialize(&messages).unwrap()];
         let envelope = ConsensusNetworkMessage::new(
-            bincode::serialize(&batches).unwrap(), policy.name, &mut signature_service,
-        ).await;
+            bincode::serialize(&batches).unwrap(),
+            policy.name,
+            &mut signature_service,
+        )
+        .await;
         let packet = Bytes::from(bincode::serialize(&envelope).unwrap());
         policy.config.mode = Mode::Targeted;
         assert!(matches!(policy.delivery(address, &packet), Delivery::Send));
         policy.config.mode = Mode::Network;
-        assert!(matches!(policy.delivery(address, &packet), Delivery::Delay(_, _)),
-                "A5 still delays each ABA message kind inside the instance window");
+        assert!(
+            matches!(policy.delivery(address, &packet), Delivery::Delay(_, _)),
+            "A5 still delays each ABA message kind inside the instance window"
+        );
     }
     policy.config.mode = Mode::Silent;
     assert!(matches!(policy.delivery(address, &wire), Delivery::Send));

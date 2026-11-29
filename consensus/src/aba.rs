@@ -136,6 +136,9 @@ impl<C: CommonCoin> Aba<C> {
                 self.accept_aux(sender, message.round, value, &mut actions)
             }
             AbaMessageKind::Decide(value) => self.accept_decide(sender, value, &mut actions),
+            // The consensus adapter validates a lock and normalizes the
+            // message before handing its bit to this state machine.
+            AbaMessageKind::Locked(_, _) => {}
         }
         actions
     }

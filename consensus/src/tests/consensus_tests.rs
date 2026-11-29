@@ -155,7 +155,7 @@ fn finalized_history_owner_is_removed_without_losing_pending_owner() {
 }
 
 #[test]
-fn grade_two_promotes_before_late_weak_dependency() {
+fn grade_two_waits_for_late_weak_dependency() {
     let committee = mock_committee();
     let genesis = Certificate::genesis(&committee);
     let genesis_parents = genesis.iter().map(|x| x.digest()).collect();
@@ -169,15 +169,42 @@ fn grade_two_promotes_before_late_weak_dependency() {
 
     state.insert_grade_one(block);
     state.mark_grade_two(block_digest.clone());
-    assert_eq!(state.promote_ready().len(), 1);
-    assert!(state.dag_digests.contains(&block_digest));
+    assert!(state.promote_ready().is_empty());
+    assert!(!state.dag_digests.contains(&block_digest));
 
     state.insert_grade_one(dependency);
     state.mark_grade_two(dependency_digest);
     let promoted = state.promote_ready();
-    assert_eq!(promoted.len(), 1);
-    assert!(state.dag_digests.contains(&block_digest));
+    assert_eq!(promoted.len(), 2);
+    assert_eq!(promoted[1].digest(), block_digest);
     assert!(state.vdag.get(&3).is_none());
+}
+
+#[test]
+fn buffered_finish_survives_gc_until_parent_becomes_accepted() {
+    let committee = mock_committee();
+    let genesis = Certificate::genesis(&committee);
+    let genesis_parents = genesis.iter().map(Certificate::digest).collect();
+    let mut state = State::new(genesis);
+    let (parent_id, parent) = mock_certificate(keys()[0].0, 1, genesis_parents);
+    let (child_id, child) = mock_certificate(
+        keys()[1].0,
+        2,
+        [parent_id.clone()].iter().cloned().collect(),
+    );
+
+    state.observe(child.clone());
+    state.mark_grade_two(child_id.clone());
+    assert!(state.promote_ready().is_empty());
+    state.last_committed_round = 12;
+    state.vdag.clear(); // The ordinary VDag retention window has elapsed.
+    state.gc_protocol_state(5);
+
+    state.observe(parent);
+    state.insert_grade_one(state.observed[&parent_id].clone());
+    state.mark_grade_two(parent_id);
+    state.promote_ready();
+    assert!(state.dag_digests.contains(&child_id));
 }
 
 #[test]
@@ -503,6 +530,39 @@ fn measure_strong_support_index() {
     );
 }
 
+#[tokio::test]
+async fn recovered_header_updates_history_without_reopening_old_round() {
+    let committee = mock_committee();
+    let name = keys()[0].0;
+    let genesis = Certificate::genesis(&committee);
+    let (tx_primary, mut rx_primary) = channel(100);
+    let (tx_output, mut rx_output) = channel(100);
+    let mut consensus = Consensus {
+        name,
+        genesis: genesis.clone(),
+        committee: committee.clone(),
+        gc_depth: 2,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+    };
+    let mut state = State::new(genesis);
+    state.last_committed_round = 20;
+    state.admission.finalized_prefix = 20;
+    let (digest, recovered) = mock_certificate(name, 1, BTreeSet::new());
+
+    consensus
+        .process_recovered_header(recovered.header, &mut state)
+        .await;
+
+    assert!(state.observed.contains_key(&digest));
+    assert!(!state.leaders.contains_key(&1));
+    assert!(!state.aba_instances.contains_key(&1));
+    assert!(!state.pending_leaders.contains_key(&1));
+    assert!(rx_primary.try_recv().is_err());
+    assert!(rx_output.try_recv().is_err());
+}
+
 #[test]
 fn unfinished_aba_instance_survives_dag_gc() {
     let committee = mock_committee();
@@ -536,11 +596,12 @@ fn forced_admission_accepts_observed_leader_and_late_history() {
 
     state.observe(leader.clone());
     state.force_observed_history_to_dag(leader, 2);
-    assert!(state.dag_digests.contains(&leader_digest));
+    assert!(!state.dag_digests.contains(&leader_digest));
     assert!(!state.dag_digests.contains(&late_digest));
 
     state.observe(late_parent);
     assert!(state.dag_digests.contains(&late_digest));
+    assert!(state.dag_digests.contains(&leader_digest));
 }
 
 #[test]
@@ -560,7 +621,7 @@ fn forced_admission_does_not_follow_virtual_edges() {
 }
 
 #[tokio::test]
-async fn commit_does_not_wait_for_missing_history_through_an_already_forced_parent() {
+async fn commit_waits_for_missing_transitive_history() {
     let committee = mock_committee();
     let (tx_primary, _rx_primary) = channel(100);
     let (tx_output, mut rx_output) = channel(100);
@@ -582,13 +643,13 @@ async fn commit_does_not_wait_for_missing_history_through_an_already_forced_pare
     );
     state.observe(middle.clone());
     state.force_observed_history_to_dag(middle, 2);
-    assert!(state.dag_digests.contains(&middle_digest));
+    assert!(!state.dag_digests.contains(&middle_digest));
     let (_, leader) = mock_certificate(keys()[0].0, 3, [middle_digest].iter().cloned().collect());
     state.mark_skipped(1);
     state.mark_skipped(2);
     consensus.queue_leader_commit(leader, 1, &mut state).await;
-    assert!(state.committed_leaders.contains(&3));
-    assert!(state.forced_history_waiters.is_empty());
+    assert!(!state.committed_leaders.contains(&3));
+    assert!(rx_output.try_recv().is_err());
 
     let owners = state.observe(late);
     for owner in owners {
@@ -604,7 +665,7 @@ async fn commit_does_not_wait_for_missing_history_through_an_already_forced_pare
     while let Ok(block) = rx_output.try_recv() {
         rounds.push(block.round());
     }
-    assert_eq!(rounds, vec![2, 3]);
+    assert_eq!(rounds, vec![1, 2, 3]);
 }
 
 #[test]
@@ -620,6 +681,253 @@ fn grade_two_dirties_only_its_r_plus_two_aba_instance() {
     let evidence: HashSet<_> = [digest].iter().cloned().collect();
     assert_eq!(state.dirty_aba_instances, dirty);
     assert_eq!(state.pending_aba_evidence.get(&5), Some(&evidence));
+}
+
+#[tokio::test]
+async fn aba_inputs_one_from_f_plus_one_accepted_virtual_paths() {
+    let committee = mock_committee();
+    let authorities: Vec<_> = committee.authorities.keys().copied().collect();
+    let (tx_primary, _rx_primary) = channel(100);
+    let (tx_output, _rx_output) = channel(100);
+    let mut consensus = Consensus {
+        name: authorities[0],
+        committee: committee.clone(),
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+        genesis: Certificate::genesis(&committee),
+    };
+    let mut state = State::new(Certificate::genesis(&committee));
+    let (leader_digest, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    state.observe(leader);
+
+    for (middle_authority, support_authority) in authorities.iter().take(2).enumerate() {
+        let mut middle = mock_certificate(authorities[middle_authority], 2, BTreeSet::new()).1;
+        middle.header.virtual_edges.insert(leader_digest.clone());
+        let middle_digest = middle.digest();
+        state.observe(middle.clone());
+        state.promote_to_dag(middle);
+
+        let support = mock_certificate(
+            *support_authority,
+            3,
+            [middle_digest].iter().cloned().collect(),
+        )
+        .1;
+        let support_digest = support.digest();
+        state.observe(support.clone());
+        state.mark_grade_two(support_digest);
+        consensus.process_dirty_aba_instances(&mut state).await;
+        assert!(!state.aba_inputs.contains(&1));
+        state.promote_to_dag(support.clone());
+        state.promote_to_dag(support);
+        if middle_authority == 0 {
+            consensus.process_dirty_aba_instances(&mut state).await;
+            assert!(!state.aba_inputs.contains(&1));
+        }
+    }
+
+    consensus.evaluate_aba_r_plus_two_input(1, &mut state).await;
+
+    assert!(state.aba_inputs.contains(&1));
+    assert_eq!(state.lock_witnesses[&1].rule, LockRule::VirtualLock);
+    let witness = &state.lock_witnesses[&1];
+    assert_eq!(witness.leader, leader_digest);
+    assert!(matches!(
+        consensus.validate_lock(1, witness, &state),
+        Evidence::Valid
+    ));
+    assert_eq!(
+        state.aba_outbox[0].kind,
+        AbaMessageKind::Locked(AbaPhase::BVal, witness.clone())
+    );
+}
+
+#[tokio::test]
+async fn aba_close_uses_the_r_plus_three_snapshot_once() {
+    for accepted_before_close in [false, true] {
+        let committee = mock_committee();
+        let (tx_primary, _rx_primary) = channel(20);
+        let mut consensus = Consensus {
+            name: keys()[0].0,
+            genesis: Certificate::genesis(&committee),
+            committee,
+            gc_depth: 50,
+            rx_primary: channel(1).1,
+            tx_primary,
+            tx_output: OutputSender::Individual(channel(1).0),
+        };
+        let mut state = State::new(consensus.genesis.clone());
+        let (leader_id, leader) =
+            mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+        let (_, mut middle) = mock_certificate(
+            keys()[1].0,
+            2,
+            [leader_id.clone()].iter().cloned().collect(),
+        );
+        middle.header.parents.clear();
+        middle.header.virtual_edges.insert(leader_id.clone());
+        let middle_id = middle.digest();
+        let (_, second_supporter) = mock_certificate(
+            keys()[3].0,
+            3,
+            [middle_id.clone()].iter().cloned().collect(),
+        );
+        let (_, supporter) =
+            mock_certificate(keys()[2].0, 3, [middle_id].iter().cloned().collect());
+        state.observe(leader);
+        state.promote_to_dag(middle.clone());
+        state.observe(middle);
+        state.observe(supporter.clone());
+        state.observe(second_supporter.clone());
+        if accepted_before_close {
+            state.promote_to_dag(supporter.clone());
+            state.promote_to_dag(second_supporter.clone());
+        }
+        consensus.input_zero_at_round_end(3, &mut state).await;
+        assert!(state.aba_outbox.is_empty());
+        consensus.input_zero_at_round_end(4, &mut state).await;
+        state.promote_to_dag(supporter);
+        state.promote_to_dag(second_supporter);
+        consensus.process_dirty_aba_instances(&mut state).await;
+        consensus.input_zero_at_round_end(4, &mut state).await;
+        assert_eq!(state.aba_outbox.len(), 1);
+        match &state.aba_outbox[0].kind {
+            AbaMessageKind::Locked(AbaPhase::BVal, lock) if accepted_before_close => {
+                assert_eq!(lock.leader, leader_id);
+                assert_eq!(lock.rule, LockRule::VirtualLock);
+            }
+            AbaMessageKind::BVal(BinaryValue::Zero) if !accepted_before_close => {}
+            other => panic!("Unexpected snapshot input {:?}", other),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_aba_witness_is_retried_during_idle_ingress() {
+    let committee = mock_committee();
+    let (tx_primary, mut rx_primary) = channel(100);
+    let (tx_consensus, rx_consensus) = channel(100);
+    let name = *committee.authorities.keys().next().unwrap();
+    let sender = *committee.authorities.keys().nth(1).unwrap();
+    let (leader_id, leader) = mock_certificate(name, 1, BTreeSet::new());
+    let witness = LockWitness {
+        leader: leader_id,
+        rule: LockRule::StrongLock,
+        paths: vec![(Digest([70; 32]), Some(Digest([71; 32])))],
+    };
+    let payload = bincode::serialize(&vec![AbaMessage {
+        instance: 1,
+        round: 0,
+        kind: AbaMessageKind::Locked(AbaPhase::BVal, witness),
+    }])
+    .unwrap();
+    Consensus::spawn(name, committee, 50, rx_consensus, tx_primary, channel(1).0);
+    tx_consensus
+        .send(ConsensusMessage::Observed(leader.header))
+        .await
+        .unwrap();
+    tx_consensus
+        .send(ConsensusMessage::Aba(sender, payload.clone()))
+        .await
+        .unwrap();
+    tx_consensus
+        .send(ConsensusMessage::Aba(sender, payload))
+        .await
+        .unwrap();
+    let expected = vec![Digest([70; 32]), Digest([71; 32])];
+    assert!(
+        matches!(rx_primary.recv().await, Some(ConsensusCommand::FetchBlocks(1, ids)) if ids == expected)
+    );
+    assert!(time::timeout(LEADER_RETRY_DELAY / 3, rx_primary.recv())
+        .await
+        .is_err());
+    assert!(
+        matches!(time::timeout(LEADER_RETRY_DELAY * 4, rx_primary.recv()).await,
+        Ok(Some(ConsensusCommand::FetchBlocks(1, ids))) if ids == expected)
+    );
+}
+
+#[tokio::test]
+async fn pending_aba_witness_retains_references_until_validation() {
+    let committee = mock_committee();
+    let (tx_primary, mut rx_primary) = channel(100);
+    let mut consensus = Consensus {
+        name: keys()[0].0,
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 0,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(channel(1).0),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    let (leader_id, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    let (middle_id, middle) = mock_certificate(
+        keys()[1].0,
+        2,
+        [leader_id.clone()].iter().cloned().collect(),
+    );
+    let (support_id, support) = mock_certificate(
+        keys()[2].0,
+        3,
+        [middle_id.clone()].iter().cloned().collect(),
+    );
+    let witness = LockWitness {
+        leader: leader_id.clone(),
+        rule: LockRule::StrongLock,
+        paths: vec![(support_id.clone(), Some(middle_id.clone()))],
+    };
+    state.observe(leader);
+    state.observe(middle);
+    consensus.ensure_aba_instance(1, &mut state).await;
+    let vote = AbaMessage {
+        instance: 1,
+        round: 0,
+        kind: AbaMessageKind::Locked(AbaPhase::BVal, witness.clone()),
+    };
+    consensus
+        .process_aba_message(keys()[1].0, vote, &mut state)
+        .await;
+    assert!(
+        matches!(rx_primary.try_recv(), Ok(ConsensusCommand::FetchBlocks(1, ids)) if ids == vec![support_id.clone()])
+    );
+    state.last_committed_round = 20;
+    state.gc_protocol_state(0);
+    assert!(state.observed.contains_key(&leader_id) && state.observed.contains_key(&middle_id));
+    state.observe(support.clone());
+    consensus.replay_lock_messages(&mut state).await;
+    assert!(!state.lock_witnesses.contains_key(&1));
+    state.promote_to_dag(support);
+    consensus.replay_lock_messages(&mut state).await;
+    assert_eq!(state.lock_witnesses.get(&1), Some(&witness));
+    assert!(state.witness_fetches.is_empty() && state.pending_locks.is_empty());
+    let wrong_proposer = mock_certificate(
+        keys()
+            .into_iter()
+            .map(|(key, _)| key)
+            .find(|key| *key != consensus.ordering_leader_authority(1))
+            .unwrap(),
+        1,
+        BTreeSet::new(),
+    )
+    .1;
+    let wrong_lock = LockWitness {
+        leader: wrong_proposer.digest(),
+        ..witness
+    };
+    state.observe(wrong_proposer);
+    assert!(matches!(
+        consensus.validate_lock(1, &wrong_lock, &state),
+        Evidence::Invalid
+    ));
+    state.aba_instances.remove(&1);
+    state.gc_protocol_state(0);
+    assert!(!state.lock_witnesses.contains_key(&1));
+    assert!(!state.observed.contains_key(&leader_id));
 }
 
 #[tokio::test]
@@ -654,7 +962,7 @@ async fn aba_offers_input_once_to_active_instances_and_leaves_archived_decisions
     consensus.ensure_aba_instance(active, &mut state).await;
     assert!(state.aba_instances[&active].decision().is_none());
     consensus
-        .offer_aba_input(active, BinaryValue::One, &mut state)
+        .offer_aba_input(active, BinaryValue::Zero, &mut state)
         .await;
     consensus
         .offer_aba_input(active, BinaryValue::Zero, &mut state)
@@ -666,7 +974,7 @@ async fn aba_offers_input_once_to_active_instances_and_leaves_archived_decisions
         vec![AbaMessage {
             instance: active,
             round: 0,
-            kind: aba::AbaMessageKind::BVal(BinaryValue::One),
+            kind: AbaMessageKind::BVal(BinaryValue::Zero),
         }]
     );
 }
@@ -698,7 +1006,7 @@ async fn missing_aba_leader_request_is_retried() {
 }
 
 #[tokio::test]
-async fn aba_one_accepts_complete_observed_leader_before_local_ready() {
+async fn aba_one_requires_a_lock_certificate_before_committing_an_observed_leader() {
     let committee = mock_committee();
     let (tx_primary, mut rx_primary) = channel(100);
     let (tx_output, mut rx_output) = channel(100);
@@ -720,16 +1028,15 @@ async fn aba_one_accepts_complete_observed_leader_before_local_ready() {
     consensus
         .apply_aba_decision(1, BinaryValue::One, &mut state)
         .await;
-    assert_eq!(rx_output.try_recv().unwrap().digest(), leader.digest());
     assert!(rx_output.try_recv().is_err());
     while let Ok(command) = rx_primary.try_recv() {
         assert!(!matches!(command, ConsensusCommand::LeaderRequest(_, _)));
     }
-    assert!(state.committed_leaders.contains(&1));
+    assert!(!state.committed_leaders.contains(&1));
 }
 
 #[tokio::test]
-async fn aba_one_recovers_ungraded_leader_without_waiting_for_history() {
+async fn aba_one_recovers_the_certified_leader_and_commits_after_recovering_history() {
     let committee = mock_committee();
     let (tx_primary, mut rx_primary) = channel(100);
     let (tx_output, mut rx_output) = channel(100);
@@ -744,28 +1051,46 @@ async fn aba_one_recovers_ungraded_leader_without_waiting_for_history() {
     };
     let mut state = State::new(Certificate::genesis(&committee));
     state.mark_skipped(1);
-    state.aba_decisions.insert(2, BinaryValue::One);
-    consensus
-        .apply_aba_decision(2, BinaryValue::One, &mut state)
-        .await;
-    assert!(matches!(
-        rx_primary.try_recv(),
-        Ok(ConsensusCommand::LeaderRequest(2, _))
-    ));
     let (parent_digest, parent) = mock_certificate(keys()[1].0, 1, BTreeSet::new());
-    let (_, leader) = mock_certificate(
+    let (leader_id, leader) = mock_certificate(
         consensus.ordering_leader_authority(2),
         2,
         [parent_digest.clone()].iter().cloned().collect(),
     );
+    // A validated certificate survives recovery of the leader payload.
+    let (middle_id, middle) = mock_certificate(
+        keys()[1].0,
+        3,
+        [leader_id.clone()].iter().cloned().collect(),
+    );
+    let (_, support) = mock_certificate(keys()[2].0, 4, [middle_id].iter().cloned().collect());
     state.observe(leader.clone());
+    state.observe(middle);
+    state.promote_to_dag(support);
+    let witness = consensus
+        .build_lock(&leader, LockRule::StrongLock, &state)
+        .unwrap();
+    state.lock_witnesses.insert(2, witness);
+    state.observed.remove(&leader_id);
+    state.aba_decisions.insert(2, BinaryValue::One);
+    consensus
+        .apply_aba_decision(2, BinaryValue::One, &mut state)
+        .await;
+    assert!(
+        matches!(rx_primary.try_recv(), Ok(ConsensusCommand::FetchBlocks(2, ids)) if ids == vec![leader_id])
+    );
+    consensus
+        .process_recovered_header(leader.header.clone(), &mut state)
+        .await;
     assert!(!state.vdag.contains_key(&2));
-    consensus.resolve_requested_leaders(&mut state).await;
-    assert!(state.committed_leaders.contains(&2));
     assert!(!state.missing_leader_requests.contains_key(&2));
+    assert!(rx_output.try_recv().is_err());
+    consensus
+        .process_recovered_header(parent.header.clone(), &mut state)
+        .await;
+    assert!(state.committed_leaders.contains(&2));
+    assert_eq!(rx_output.try_recv().unwrap().digest(), parent_digest);
     assert_eq!(rx_output.try_recv().unwrap().digest(), leader.digest());
-    state.observe(parent);
-    consensus.drain_ready_leaders(&mut state).await;
     assert!(rx_output.try_recv().is_err());
 }
 
@@ -849,15 +1174,22 @@ async fn leader_commits_wait_for_the_previous_leader() {
 }
 
 async fn commit_observed_in_order(blocks: Vec<Certificate>) -> Vec<Certificate> {
+    commit_ingress_in_order(
+        blocks
+            .into_iter()
+            .map(|block| ConsensusMessage::Observed(block.header))
+            .collect(),
+    )
+    .await
+}
+
+async fn commit_ingress_in_order(messages: Vec<ConsensusMessage>) -> Vec<Certificate> {
     let committee = mock_committee();
-    let (tx_ingress, rx_primary) = channel(blocks.len() + 1);
+    let (tx_ingress, rx_primary) = channel(messages.len() + 1);
     let (tx_primary, _rx_commands) = channel(100);
     let (tx_output, mut rx_output) = channel(100);
-    for block in blocks {
-        tx_ingress
-            .send(ConsensusMessage::Observed(block.header))
-            .await
-            .unwrap();
+    for message in messages {
+        tx_ingress.send(message).await.unwrap();
     }
     drop(tx_ingress);
     let mut consensus = Consensus {
@@ -890,16 +1222,22 @@ async fn late_leader_rechecks_existing_rule_one_support() {
     let leader = first_round.pop_front().unwrap();
     let (mut support, _) = make_certificates(2, 2, &parents, &authorities[..3]);
     let last_support = support.pop_back().unwrap();
-    let mut arrivals: Vec<_> = first_round.into_iter().chain(support).collect();
+    let mut arrivals: Vec<_> = first_round
+        .into_iter()
+        .chain(support)
+        .map(|block| ConsensusMessage::Observed(block.header))
+        .collect();
     let mut below_threshold = arrivals.clone();
-    below_threshold.push(leader.clone());
-    assert!(commit_observed_in_order(below_threshold).await.is_empty());
-    arrivals.push(last_support);
+    below_threshold.push(ConsensusMessage::GradeTwo(leader.clone()));
+    assert!(commit_ingress_in_order(below_threshold).await.is_empty());
+    arrivals.push(ConsensusMessage::Observed(last_support.header));
 
-    // Three observed supporters suffice, but only after the complete leader arrives.
-    assert!(commit_observed_in_order(arrivals.clone()).await.is_empty());
-    arrivals.push(leader.clone());
-    assert_eq!(commit_observed_in_order(arrivals).await, vec![leader]);
+    // Three observed supporters suffice once the leader enters the DAG.
+    assert!(commit_ingress_in_order(arrivals.clone()).await.is_empty());
+    arrivals.push(ConsensusMessage::Observed(leader.header.clone()));
+    assert!(commit_ingress_in_order(arrivals.clone()).await.is_empty());
+    arrivals.push(ConsensusMessage::GradeTwo(leader.clone()));
+    assert_eq!(commit_ingress_in_order(arrivals).await, vec![leader]);
 }
 
 async fn check_late_rule_two_support(late_leader: bool) {
@@ -979,13 +1317,16 @@ async fn check_late_aba_support(virtual_path: bool) {
         3,
         [middle_digest.clone()].iter().cloned().collect(),
     );
-    state.observe(leader);
+    state.promote_to_dag(leader);
     state.observe(support);
     state.mark_grade_two(support_digest);
+    state.promote_ready();
     consensus.process_dirty_aba_instances(&mut state).await;
     assert!(!state.aba_inputs.contains(&1));
 
     state.observe(middle.clone());
+    state.mark_grade_two(middle.digest());
+    state.promote_ready();
     consensus.process_dirty_aba_instances(&mut state).await;
     if virtual_path {
         // One virtual supporter is still below f+1. Duplicate arrivals cannot
@@ -998,11 +1339,12 @@ async fn check_late_aba_support(virtual_path: bool) {
             mock_certificate(keys()[3].0, 3, [middle_digest].iter().cloned().collect());
         state.observe(second);
         state.mark_grade_two(digest);
+        state.promote_ready();
         consensus.process_dirty_aba_instances(&mut state).await;
     }
     assert!(state.aba_inputs.contains(&1));
     assert!(state.aba_outbox.iter().any(|message| message.instance == 1
-        && message.kind == aba::AbaMessageKind::BVal(BinaryValue::One)));
+        && matches!(message.kind, AbaMessageKind::Locked(AbaPhase::BVal, _))));
 }
 
 #[tokio::test]
@@ -1263,7 +1605,7 @@ async fn missing_leader() {
 }
 
 #[test]
-fn no_wait_grade_two_promotes_with_missing_strong_and_weak_dependencies() {
+fn early_finish_waits_for_strong_and_weak_dependencies() {
     for finish_first in [false, true] {
         let committee = mock_committee();
         let mut state = State::new(Certificate::genesis(&committee));
@@ -1283,14 +1625,14 @@ fn no_wait_grade_two_promotes_with_missing_strong_and_weak_dependencies() {
             );
             state.mark_grade_two(digest.clone());
         }
-        assert_eq!(state.promote_ready().len(), 1);
-        assert!(state.dag_digests.contains(&digest));
+        assert!(state.promote_ready().is_empty());
+        assert!(!state.dag_digests.contains(&digest));
         assert!(state.promote_ready().is_empty());
     }
 }
 
 #[tokio::test]
-async fn no_wait_final_output_omits_unavailable_history() {
+async fn final_output_waits_for_unavailable_history() {
     let committee = mock_committee();
     let (tx_primary, _rx_primary) = channel(100);
     let (tx_output, mut rx_output) = channel(100);
@@ -1315,14 +1657,8 @@ async fn no_wait_final_output_omits_unavailable_history() {
     consensus
         .queue_leader_commit(leader.clone(), 3, &mut state)
         .await;
-    assert!(state.committed_leaders.contains(&2));
-    assert_eq!(rx_output.try_recv().unwrap(), leader);
-    assert!(
-        rx_output.try_recv().is_err(),
-        "No fabricated ancestor may be emitted"
-    );
-    assert!(
-        state.forced_history_waiters.is_empty(),
-        "A finalized leader must not retain unavailable-history owners forever"
-    );
+    assert!(!state.committed_leaders.contains(&2));
+    assert!(state.pending_leaders.contains_key(&2));
+    assert!(rx_output.try_recv().is_err());
+    assert_eq!(state.forced_history_waiters.len(), 2);
 }

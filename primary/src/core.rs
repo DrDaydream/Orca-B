@@ -1,5 +1,5 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::aggregators::{CertificatesAggregator, GrbcVotesAggregator};
+use crate::aggregators::GrbcVotesAggregator;
 use crate::error::{DagError, DagResult};
 #[cfg(test)]
 use crate::messages::Proposal;
@@ -20,7 +20,7 @@ use crypto::Hash as _;
 use crypto::{Digest, PublicKey, SignatureService, SignatureVerifier};
 use log::{debug, error, warn};
 use network::{CancelHandler, ReliableSender};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +40,11 @@ const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
 struct SavedVotes {
     votes: Vec<GrbcVote>,
     sent: usize,
+}
+
+struct PendingHeader {
+    header: Header,
+    stored: bool,
 }
 
 pub struct Core {
@@ -87,24 +92,23 @@ pub struct Core {
     /// Authenticated headers whose payload is available on our workers.
     proposal_headers: HashMap<Digest, Header>,
     validated: HashSet<Digest>,
+    pending_headers: HashMap<Digest, PendingHeader>,
+    metadata_waiters: HashMap<Digest, HashSet<Digest>>,
+    disk_metadata: VecDeque<Header>,
     last_ready: HashMap<Round, HashSet<PublicKey>>,
     local_votes: HashMap<Digest, SavedVotes>,
     deferred_vote_blocks: usize,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
-    certificates_aggregators: HashMap<Round, Box<CertificatesAggregator>>,
+    accepted: BTreeMap<Round, BTreeMap<PublicKey, Digest>>,
+    parent_round: Round,
     /// Local records delivered after the ECHO quorum or READY relay threshold.
     grade_one_certificates: HashMap<Digest, Certificate>,
     /// Header IDs whose broadcast no longer needs local processing.
     completed: HashSet<Digest>,
-    /// Own proposals already delivered locally but still owing normal GRBC
-    /// participation to other nodes. Local delivery is not network FINISH.
-    own_pending_grbc: HashSet<Digest>,
-    /// One locally delivered self proposal per round, including after FINISH.
-    own_local_deliveries: HashMap<Round, Digest>,
-    /// Completed blocks not yet referenced by a weak edge.
-    weak_edge_candidates: HashMap<Digest, Round>,
+    /// Accepted causal links, excluding virtual votes.
+    causal_edges: HashMap<Digest, Vec<Digest>>,
     /// Sender only for small synchronization requests.
     network: ReliableSender,
     /// Keeps the cancel handlers of the messages we sent.
@@ -131,6 +135,7 @@ impl Core {
         rx_consensus: Receiver<ConsensusCommand>,
         tx_cleanup: tokio::sync::watch::Sender<Round>,
     ) {
+        synchronizer.edges.seed_genesis(&committee);
         tokio::spawn(async move {
             Self {
                 name,
@@ -158,17 +163,19 @@ impl Core {
                 votes_aggregators: HashMap::new(),
                 proposal_headers: HashMap::new(),
                 validated: HashSet::new(),
+                pending_headers: HashMap::new(),
+                metadata_waiters: HashMap::new(),
+                disk_metadata: VecDeque::new(),
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
-                certificates_aggregators: HashMap::with_capacity(2 * gc_depth as usize),
+                accepted: BTreeMap::new(),
+                parent_round: 0,
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
-                own_pending_grbc: HashSet::new(),
-                own_local_deliveries: HashMap::new(),
-                weak_edge_candidates: HashMap::new(),
+                causal_edges: HashMap::new(),
                 network: ReliableSender::new(),
                 cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
             }
@@ -183,48 +190,164 @@ impl Core {
     }
 
     async fn process_received_header(&mut self, header: Header) -> DagResult<()> {
-        ensure!(
-            header.round >= self.gc_round,
-            DagError::TooOld(header.id.clone(), header.round)
-        );
+        let recovery = header.round < self.gc_round
+            && self
+                .synchronizer
+                .edges
+                .recovery_requested(&header.block_digest());
+        if header.round < self.gc_round && !recovery {
+            ensure!(
+                self.synchronizer.edges.requested(&header.block_digest()),
+                DagError::TooOld(header.id.clone(), header.round)
+            );
+            header.verify(&self.committee)?;
+            return self
+                .process_stored_proposal(StoredProposalHeader::Metadata(header))
+                .await;
+        }
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
             return Ok(());
         }
-        if let Some(stored) = prepare_remote_header(
+        let arrival = prepare_remote_header(
             header,
             &self.committee,
             &mut self.synchronizer,
             &mut self.store,
             None,
+            recovery,
         )
-        .await?
-        {
-            self.process_stored_proposal(stored).await?;
-        }
-        Ok(())
+        .await?;
+        self.process_stored_proposal(arrival).await
     }
 
     async fn process_stored_proposal(&mut self, stored: StoredProposalHeader) -> DagResult<()> {
-        let header = stored.into_header();
-        if self.grbc_finished(&header.id) {
+        let (header, stored) = match stored {
+            StoredProposalHeader::Stored(header, _guard) => (header, true),
+            StoredProposalHeader::Metadata(header) => (header, false),
+        };
+        let block_digest = header.block_digest();
+        if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
+            self.synchronizer.edges.finish_recovery(&block_digest);
             return Ok(());
         }
-        ensure!(
-            header.round >= self.gc_round,
-            DagError::TooOld(header.id.clone(), header.round)
-        );
-        self.missing_proposals.remove(&header.block_digest());
-        // Consensus may traverse complete, authenticated data before local
-        // GRBC delivery. This experimental early path assumes no equivocation;
-        // voting proceeds independently of local DAG dependency availability.
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.proposal_headers.entry(header.id.clone())
+        let recovery = self.synchronizer.edges.recovery_requested(&block_digest)
+            && header.round < self.gc_round;
+        if header.round < self.gc_round
+            && !recovery
+            && !self.synchronizer.edges.requested(&block_digest)
         {
-            entry.insert(header.clone());
-            self.tx_consensus
-                .send(ConsensusMessage::Observed(header.clone()))
-                .await
-                .expect("Failed to send observed proposal");
+            return Ok(());
+        }
+        if stored {
+            self.missing_proposals.remove(&block_digest);
+        }
+        if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
+            pending.stored |= stored;
+            return Ok(());
+        }
+        self.admit_header(block_digest, PendingHeader { header, stored })
+            .await
+    }
+
+    // A digest authenticates the target's identity and round. Consult persisted
+    // signed headers only on cache misses, including old weak-edge targets.
+    async fn admit_header(&mut self, digest: Digest, candidate: PendingHeader) -> DagResult<()> {
+        let header = &candidate.header;
+        let recovery =
+            header.round < self.gc_round && self.synchronizer.edges.recovery_requested(&digest);
+        if self.proposal_headers.contains_key(&header.id)
+            || (header.round < self.gc_round
+                && !recovery
+                && !self.synchronizer.edges.requested(&digest))
+        {
+            return Ok(());
+        }
+        let edges = self.synchronizer.edges.clone();
+        let missing =
+            edges.check_and_register(&digest, header, &self.committee, self.quorum_threshold)?;
+        if !missing.is_empty() {
+            let mut fetch = Vec::new();
+            let mut waiting = false;
+            for dependency in missing {
+                if recovery {
+                    edges.request_recovery(&dependency);
+                }
+                if edges.request_if_missing(&dependency)
+                    && !self.pending_headers.contains_key(&dependency)
+                {
+                    if let Some(parent) =
+                        crate::proposal_store::load_proposal(&mut self.store, &dependency).await?
+                    {
+                        ensure!(
+                            parent.block_digest() == dependency,
+                            DagError::MalformedHeader(header.id.clone())
+                        );
+                        parent.verify(&self.committee)?;
+                        if edges
+                            .check_and_register(
+                                &dependency,
+                                &parent,
+                                &self.committee,
+                                self.quorum_threshold,
+                            )?
+                            .is_empty()
+                        {
+                            continue;
+                        }
+                        // Each disk parent goes through the same checks as a network
+                        // header. Yield to the Core loop between levels of old history.
+                        self.disk_metadata.push_back(parent);
+                    } else {
+                        fetch.push(dependency.clone());
+                    }
+                }
+                waiting = true;
+                self.metadata_waiters
+                    .entry(dependency)
+                    .or_default()
+                    .insert(digest.clone());
+            }
+            if !fetch.is_empty() {
+                let peer = (header.author != self.name).then_some(header.author);
+                self.request_proposals(fetch, header.round, peer);
+            }
+            if waiting {
+                self.pending_headers.insert(digest, candidate);
+                return Ok(());
+            }
+            // All cache misses were satisfied by verified disk headers.
+            // Recheck their slots and quorum before publishing this header.
+            let still_missing = edges.check_and_register(
+                &digest,
+                header,
+                &self.committee,
+                self.quorum_threshold,
+            )?;
+            debug_assert!(
+                still_missing.is_empty(),
+                "Only Core can evict checked positions"
+            );
+        }
+        if !candidate.stored || (header.round < self.gc_round && !recovery) {
+            return Ok(());
+        }
+        let header = candidate.header;
+        edges.finish_recovery(&digest);
+        if !recovery {
+            self.proposal_headers
+                .insert(header.id.clone(), header.clone());
+        }
+        let message = if recovery {
+            ConsensusMessage::Recovered(header.clone())
+        } else {
+            ConsensusMessage::Observed(header.clone())
+        };
+        self.tx_consensus
+            .send(message)
+            .await
+            .expect("Failed to send observed proposal");
+        if recovery {
+            return Ok(());
         }
         if let Some(votes) = self.pending_votes.remove(&header.id) {
             for vote in votes {
@@ -238,32 +361,26 @@ impl Core {
                 }
             }
         }
-        if header.author == self.name
-            && !self.completed.contains(&header.id)
-            && self
-                .own_local_deliveries
-                .get(&header.round)
-                .map_or(true, |id| id == &header.id)
-        {
-            // Our worker quorum and local storage already confirmed this proposal.
-            // Deliver it locally now, while continuing ECHO/READY for peers.
-            let block = Certificate {
-                header: header.clone(),
-                votes: Vec::new(),
-            };
-            self.own_local_deliveries
-                .insert(header.round, header.id.clone());
-            self.own_pending_grbc.insert(header.id.clone());
-            self.deliver_grade_one(&header).await?;
-            if self.record_completed(&block).await? {
-                self.tx_consensus
-                    .send(ConsensusMessage::GradeTwo(block.clone()))
-                    .await
-                    .expect("Failed to deliver our local proposal");
-                self.try_advance_completed(block).await?;
+        self.process_header(&header).await
+    }
+
+    async fn resume_metadata_waiters(&mut self) -> DagResult<()> {
+        let mut children = HashSet::new();
+        for digest in self.synchronizer.edges.take_arrivals() {
+            if let Some(waiters) = self.metadata_waiters.remove(&digest) {
+                children.extend(waiters);
             }
         }
-        self.process_header(&header).await
+        for id in children {
+            if let Some(header) = self.pending_headers.remove(&id) {
+                match self.admit_header(id, header).await {
+                    Err(error @ DagError::StoreError(_)) => return Err(error),
+                    Err(error) => warn!("Ignoring invalid repaired proposal: {}", error),
+                    Ok(()) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Count a fresh authenticated vote and report only threshold crossings.
@@ -346,6 +463,26 @@ impl Core {
 
     async fn process_consensus_command(&mut self, command: ConsensusCommand) -> DagResult<()> {
         match command {
+            ConsensusCommand::FetchBlocks(round, digests) => {
+                for digest in &digests {
+                    self.synchronizer.edges.request_recovery(digest);
+                }
+                for chunk in digests.chunks(128) {
+                    self.request_proposals(chunk.to_vec(), round, None);
+                }
+            }
+            ConsensusCommand::Accepted(blocks) => {
+                let mut dirty = BTreeSet::new();
+                for block in blocks {
+                    let round = block.round();
+                    if round >= self.gc_round && self.record_accepted(block) {
+                        dirty.insert(round);
+                    }
+                }
+                for round in dirty {
+                    self.publish_parent_set(round).await;
+                }
+            }
             ConsensusCommand::Cleanup(block) => self.process_committed(vec![block]).await?,
             ConsensusCommand::CleanupBatch(blocks) => self.process_committed(blocks).await?,
             ConsensusCommand::AbaBroadcast(_) => {
@@ -372,15 +509,13 @@ impl Core {
         Ok(())
     }
 
-    /// These commands come only from this node's actual consensus output.
-    /// A committed block with complete local data can satisfy dependencies and
-    /// count toward the next round without reconstructing its GRBC vote quorum.
+    /// Publish actual commit records to readers and advance the storage cleanup watermark.
     async fn process_committed(&mut self, blocks: Vec<Certificate>) -> DagResult<()> {
-        let mut completed = Vec::new();
         let mut notifications = Vec::new();
         for block in &blocks {
             let header = &block.header;
             let digest = block.digest();
+            self.synchronizer.edges.finish_recovery(&digest);
             // Usually Core already observed this header. The store fallback
             // also covers a stored result still waiting for Core registration.
             ensure!(
@@ -403,64 +538,15 @@ impl Core {
                     stored == *header,
                     DagError::MalformedHeader(header.id.clone())
                 );
-                if header.round >= self.gc_round {
-                    self.proposal_headers.insert(header.id.clone(), stored);
-                }
             }
-            notifications.push((digest.clone(), header.id.clone()));
-            // Old committed history still releases disk-backed dependencies,
-            // but must not repopulate state below an unchanged GC boundary.
-            if header.round < self.gc_round {
-                self.record_completed(block).await?;
-                continue;
+            if !self.completed.contains(&header.id) {
+                self.store
+                    .write(digest.to_vec(), bincode::serialize(block)?)
+                    .await;
             }
-            // Commitment also closes this author's voting slot; it must not
-            // permit a later conflicting variant to elicit a fresh local vote.
-            // Our stored proposal may still be queued for Core registration.
-            // Preserve the real ECHO and READY contribution in that case too.
-            if header.author == self.name
-                && !self.completed.contains(&header.id)
-                && self
-                    .own_local_deliveries
-                    .get(&header.round)
-                    .map_or(true, |id| id == &header.id)
-            {
-                self.own_pending_grbc.insert(header.id.clone());
-                self.own_local_deliveries
-                    .entry(header.round)
-                    .or_insert_with(|| header.id.clone());
-            }
-            if header.author != self.name && !self.own_pending_grbc.contains(&header.id) {
-                self.last_voted
-                    .entry(header.round)
-                    .or_default()
-                    .insert(header.author);
-                self.last_ready
-                    .entry(header.round)
-                    .or_default()
-                    .insert(header.author);
-            }
-            if self.record_completed(block).await? {
-                self.missing_proposals.remove(&digest);
-                // A self proposal can be committed while its stored-header
-                // callback is queued. Its authenticated votes must survive
-                // until registration resumes the ordinary ECHO/READY path.
-                if !self.own_pending_grbc.contains(&header.id) {
-                    if let Some(votes) = self.pending_votes.remove(&header.id) {
-                        for vote in votes {
-                            self.missing_proposals.remove(&vote.block_digest());
-                        }
-                    }
-                }
-                completed.push(block);
-            }
+            notifications.push((digest, header.id.clone()));
         }
-        // Publish the entire causal sequence before checking round advancement,
-        // so descendants see the committed ancestors in the same batch.
         self.synchronizer.committed(notifications).await;
-        for block in completed {
-            self.try_advance_completed(block.clone()).await?;
-        }
         let round = blocks.iter().map(Certificate::round).max().unwrap_or(0);
         if self.consensus_round.fetch_max(round, Ordering::Relaxed) < round {
             self.tx_cleanup.send_replace(round);
@@ -530,20 +616,9 @@ impl Core {
         if self.grbc_finished(&header.id) || !self.proposal_headers.contains_key(&header.id) {
             return Ok(());
         }
-        if header.author == self.name
-            && self
-                .own_local_deliveries
-                .get(&header.round)
-                .map_or(false, |id| id != &header.id)
-        {
-            return Ok(());
-        }
         if self.validated.contains(&header.id) {
             return self.evaluate_grbc(header).await;
         }
-        // Experimental no-wait path: parent availability and parent metadata
-        // validation do not gate ECHO, READY or FINISH. The signed proposal
-        // was authenticated and its payload confirmed by our workers.
         self.validated.insert(header.id.clone());
         if self
             .last_voted
@@ -585,6 +660,13 @@ impl Core {
                 return Ok(());
             }
             pending.push(vote.clone());
+            if self
+                .pending_headers
+                .get(&digest)
+                .map_or(false, |entry| entry.stored)
+            {
+                return Ok(());
+            }
             let first = match self.missing_proposals.entry(digest.clone()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert((vote.round, Instant::now()));
@@ -595,8 +677,7 @@ impl Core {
             if first && !self.in_flight.contains(&digest) {
                 // A correct voter already has the authenticated header. Try it
                 // first; the existing retry path still queries every peer.
-                self.request_proposal(digest, vote.round, Some(vote.author))
-                    .await;
+                self.request_proposals(vec![digest], vote.round, Some(vote.author));
             }
             return Ok(());
         }
@@ -656,7 +737,7 @@ impl Core {
     }
 
     fn grbc_finished(&self, id: &Digest) -> bool {
-        self.completed.contains(id) && !self.own_pending_grbc.contains(id)
+        self.completed.contains(id)
     }
 
     async fn deliver_grade_one(&mut self, header: &Header) -> DagResult<()> {
@@ -671,6 +752,9 @@ impl Core {
                 .send(ConsensusMessage::GradeOne(block))
                 .await
                 .expect("Failed to deliver READY");
+            if header.round == self.parent_round {
+                self.publish_parent_set(header.round).await;
+            }
         }
         Ok(())
     }
@@ -693,7 +777,6 @@ impl Core {
                     .map_or(false, |s| s.ready_weight >= self.quorum_threshold),
             DagError::CertificateRequiresQuorum
         );
-        self.own_pending_grbc.remove(&block.header.id);
         if self.completed.contains(&block.header.id) {
             return Ok(());
         }
@@ -704,12 +787,14 @@ impl Core {
                 .send(ConsensusMessage::GradeTwo(block.clone()))
                 .await
                 .expect("Failed to send grade-2 certificate to consensus");
-            self.try_advance_completed(block).await?;
+            if block.round() == self.parent_round {
+                self.publish_parent_set(block.round()).await;
+            }
         }
         Ok(())
     }
 
-    async fn request_proposal(&mut self, digest: Digest, round: Round, peer: Option<PublicKey>) {
+    fn request_proposals(&mut self, digests: Vec<Digest>, round: Round, peer: Option<PublicKey>) {
         let addresses = self
             .committee
             .others_primaries(&self.name)
@@ -717,7 +802,7 @@ impl Core {
             .filter(|(name, _)| peer.map_or(true, |peer| peer == *name))
             .map(|(_, authority)| authority.primary_to_primary)
             .collect();
-        let message = PrimaryMessage::CertificatesRequest(vec![digest], self.name);
+        let message = PrimaryMessage::CertificatesRequest(digests, self.name);
         let bytes = bincode::serialize(&message).expect("Failed to serialize proposal request");
         // The request is retried by its originating protocol timer.
         let (handlers, _) = try_broadcast(&mut self.network, addresses, Bytes::from(bytes));
@@ -737,50 +822,89 @@ impl Core {
             .await;
         if block.round() >= self.gc_round {
             self.completed.insert(block.header.id.clone());
-            self.weak_edge_candidates.insert(digest, block.round());
         }
         Ok(true)
     }
 
-    async fn try_advance_completed(&mut self, certificate: Certificate) -> DagResult<()> {
-        // A completed quorum advances without waiting for its causal dependencies.
-        if let Some(parents) = self
-            .certificates_aggregators
-            .entry(certificate.round())
-            .or_insert_with(|| Box::new(CertificatesAggregator::new()))
-            .append(certificate.clone(), &self.committee)?
-        {
-            let round = certificate.round();
-            let virtual_edges = self
-                .grade_one_certificates
-                .iter()
-                .filter(|(_, certificate)| {
-                    certificate.round() == round && !self.completed.contains(&certificate.header.id)
-                })
-                .map(|(digest, _)| digest.clone())
-                .collect();
-            let weak_edges: Vec<_> = self
-                .weak_edge_candidates
-                .iter()
-                .filter(|(_, block_round)| **block_round < round)
-                .map(|(digest, _)| digest.clone())
-                .collect();
-            for digest in &parents {
-                self.weak_edge_candidates.remove(digest);
+    fn record_accepted(&mut self, block: Certificate) -> bool {
+        let digest = block.digest();
+        let slot = self
+            .accepted
+            .entry(block.round())
+            .or_default()
+            .entry(block.origin());
+        if let std::collections::btree_map::Entry::Vacant(first) = slot {
+            first.insert(digest.clone());
+            self.causal_edges.insert(
+                digest,
+                block
+                    .header
+                    .parents
+                    .into_iter()
+                    .chain(block.header.weak_edges)
+                    .collect(),
+            );
+            return true;
+        }
+        false
+    }
+
+    async fn publish_parent_set(&mut self, round: Round) {
+        if round < self.parent_round {
+            return;
+        }
+        let row = match self.accepted.get(&round) {
+            Some(row) => row,
+            None => return,
+        };
+        let stake: Stake = row.keys().map(|name| self.committee.stake(name)).sum();
+        if stake < self.quorum_threshold {
+            return;
+        }
+        let parents: Vec<_> = row.values().cloned().collect();
+        let bound = self.committee.size().saturating_sub(1) / 3;
+        let mut virtual_edges: Vec<_> = self
+            .grade_one_certificates
+            .iter()
+            .filter(|(_, block)| {
+                block.round() == round
+                    && !row.contains_key(&block.origin())
+                    && !self.completed.contains(&block.header.id)
+            })
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        virtual_edges.sort_unstable();
+        virtual_edges.truncate(bound);
+        // Only causal edges contribute to reachability. A vertex referenced
+        // elsewhere in the DAG may still be unreachable from these parents.
+        let mut reachable = HashSet::new();
+        let mut visit = parents.clone();
+        while let Some(digest) = visit.pop() {
+            if reachable.insert(digest.clone()) {
+                if let Some(edges) = self.causal_edges.get(&digest) {
+                    visit.extend(edges.iter().cloned());
+                }
             }
-            for digest in &weak_edges {
-                self.weak_edge_candidates.remove(digest);
-            }
+        }
+        let weak_edges = self
+            .accepted
+            .range(..round)
+            .flat_map(|(_, row)| row.values())
+            .filter(|digest| !reachable.contains(*digest))
+            .take(bound)
+            .cloned()
+            .collect();
+        if round > self.parent_round {
+            self.parent_round = round;
             self.tx_consensus
                 .send(ConsensusMessage::RoundAdvanced(round + 1))
                 .await
                 .expect("Failed to notify consensus of round advancement");
-            self.tx_proposer
-                .send((parents, weak_edges, virtual_edges, round))
-                .await
-                .expect("Failed to send GRBC edges to proposer");
         }
-        Ok(())
+        self.tx_proposer
+            .send((parents, weak_edges, virtual_edges, round))
+            .await
+            .expect("Failed to send GRBC edges to proposer");
     }
 
     async fn process_primary_message(&mut self, message: PrimaryMessage) -> DagResult<()> {
@@ -845,6 +969,41 @@ impl Core {
         Ok(())
     }
 
+    fn retry_edge_metadata(&mut self) {
+        let mut due = HashMap::<Round, Vec<Digest>>::new();
+        for (digest, waiters) in &self.metadata_waiters {
+            if self.pending_headers.contains_key(digest) {
+                // Its signed body is already local and waiting on its own edges.
+                continue;
+            }
+            if let Some(round) = waiters
+                .iter()
+                .filter_map(|id| self.pending_headers.get(id))
+                .map(|pending| pending.header.round)
+                .max()
+            {
+                due.entry(round).or_default().push(digest.clone());
+            }
+        }
+        for (round, mut digests) in due {
+            digests.sort_unstable();
+            for digest in &digests {
+                let active_recovery = self
+                    .metadata_waiters
+                    .get(digest)
+                    .into_iter()
+                    .flat_map(|waiters| waiters.iter())
+                    .any(|id| self.synchronizer.edges.recovery_requested(id));
+                if active_recovery {
+                    self.synchronizer.edges.request_recovery(digest);
+                }
+            }
+            for chunk in digests.chunks(128) {
+                self.request_proposals(chunk.to_vec(), round, None);
+            }
+        }
+    }
+
     async fn retry_missing_proposals(&mut self) {
         let pending: Vec<_> = self
             .missing_proposals
@@ -855,13 +1014,14 @@ impl Core {
             .map(|(digest, (round, _))| (digest.clone(), *round))
             .collect();
         for (digest, round) in pending {
-            self.request_proposal(digest, round, None).await;
+            self.request_proposals(vec![digest], round, None);
         }
     }
 
     // Main loop listening to incoming messages.
     pub async fn run(&mut self) {
         let tx_votes = self.tx_votes.clone();
+        let metadata_ready = self.synchronizer.edges.wake.clone();
         let mut repair = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             let result = tokio::select! {
@@ -877,8 +1037,15 @@ impl Core {
 
                 // Validated headers from proposals and completed worker repairs share one queue.
                 Some(header) = self.rx_proposals.recv() => self.process_stored_proposal(header).await,
+                _ = std::future::ready(()), if !self.disk_metadata.is_empty() => {
+                    let parent = self.disk_metadata.pop_front().expect("Pending disk header");
+                    self.process_stored_proposal(StoredProposalHeader::Metadata(parent)).await
+                }
                 Some(command) = self.rx_consensus.recv() => self.process_consensus_command(command).await,
+                _ = metadata_ready.notified() => self.resume_metadata_waiters().await,
                 _ = repair.tick() => {
+                    self.clean_edge_metadata(self.gc_round);
+                    self.retry_edge_metadata();
                     self.retry_missing_proposals().await;
                     Ok(())
                 },
@@ -897,6 +1064,46 @@ impl Core {
         }
     }
 
+    fn clean_edge_metadata(&mut self, oldest: Round) {
+        let edges = &self.synchronizer.edges;
+        // A current weak edge can need a chain below the GC watermark.
+        // Trace only pending roots and retain every position needed by them,
+        // including siblings already checked before the next repair arrived.
+        let mut frontier: Vec<_> = self
+            .pending_headers
+            .iter()
+            .filter(|(digest, pending)| {
+                pending.header.round >= oldest || edges.recovery_requested(digest)
+            })
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        let mut pinned = HashSet::new();
+        while let Some(digest) = frontier.pop() {
+            if !pinned.insert(digest.clone()) {
+                continue;
+            }
+            if let Some(pending) = self.pending_headers.get(&digest) {
+                let header = &pending.header;
+                frontier.extend(
+                    header
+                        .parents
+                        .iter()
+                        .chain(&header.weak_edges)
+                        .chain(&header.virtual_edges)
+                        .cloned(),
+                );
+            }
+        }
+        self.pending_headers
+            .retain(|digest, _| pinned.contains(digest));
+        let pending = &self.pending_headers;
+        self.metadata_waiters.retain(|_, waiters| {
+            waiters.retain(|id| pending.contains_key(id));
+            !waiters.is_empty()
+        });
+        edges.clean(oldest, &pinned, &self.metadata_waiters);
+    }
+
     fn cleanup(&mut self) {
         let gc_round = self
             .consensus_round
@@ -905,15 +1112,13 @@ impl Core {
         if gc_round <= self.gc_round {
             return;
         }
+        self.clean_edge_metadata(gc_round);
         self.last_voted.retain(|round, _| *round >= gc_round);
         self.last_ready.retain(|round, _| *round >= gc_round);
         self.proposal_headers.retain(|_, h| h.round >= gc_round);
         let headers = &self.proposal_headers;
         self.validated.retain(|id| headers.contains_key(id));
         self.completed.retain(|id| headers.contains_key(id));
-        self.own_pending_grbc.retain(|id| headers.contains_key(id));
-        self.own_local_deliveries
-            .retain(|round, _| *round >= gc_round);
         self.votes_aggregators
             .retain(|id, _| headers.contains_key(id));
         self.missing_proposals
@@ -927,12 +1132,20 @@ impl Core {
             .count();
         self.pending_votes
             .retain(|_, votes| votes.first().map_or(false, |v| v.round >= gc_round));
-        self.certificates_aggregators
-            .retain(|round, _| *round >= gc_round);
+        let causal_edges = &mut self.causal_edges;
+        self.accepted.retain(|round, row| {
+            if *round < gc_round {
+                for digest in row.values() {
+                    causal_edges.remove(digest);
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.grade_one_certificates
             .retain(|_, c| c.round() >= gc_round);
-        self.weak_edge_candidates
-            .retain(|_, round| *round >= gc_round);
+
         self.cancel_handlers.retain(|round, _| *round >= gc_round);
         self.gc_round = gc_round;
     }

@@ -26,6 +26,7 @@ impl Harness {
         let store = Store::new(&path).unwrap();
         let (tx_headers, headers) = channel(100);
         let sync = Synchronizer::new(name, store.clone(), tx_headers);
+        sync.edges.seed_genesis(&c);
         let (tx_events, events) = channel(100);
         let (tx_parents, parents) = channel(100);
         let (tx_votes, outgoing) = channel(100);
@@ -63,12 +64,14 @@ impl Harness {
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
-                certificates_aggregators: HashMap::new(),
+                accepted: BTreeMap::new(),
+                parent_round: 0,
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
-                own_pending_grbc: HashSet::new(),
-                own_local_deliveries: HashMap::new(),
-                weak_edge_candidates: HashMap::new(),
+                pending_headers: HashMap::new(),
+                metadata_waiters: HashMap::new(),
+                disk_metadata: VecDeque::new(),
+                causal_edges: HashMap::new(),
                 network: ReliableSender::new(),
                 cancel_handlers: HashMap::new(),
             },
@@ -87,6 +90,14 @@ impl Harness {
             votes.extend(dispatch.votes);
         }
         votes
+    }
+
+    async fn supply_metadata(&mut self, header: &Header) {
+        header.verify(&self.core.committee).unwrap();
+        self.core
+            .process_stored_proposal(StoredProposalHeader::Metadata(header.clone()))
+            .await
+            .unwrap();
     }
 
     fn grades(&mut self) -> Vec<u8> {
@@ -160,20 +171,17 @@ async fn echo_quorum_delivers_ready_but_never_finish() {
 }
 
 #[tokio::test]
-async fn own_proposal_delivers_immediately_and_still_supplies_peer_ready_votes() {
+async fn own_proposal_waits_for_the_same_ready_quorum_as_remote_proposals() {
     let mut h = Harness::new("self_deliver", 3);
     let p = proposal(); // Fixture proposer is node 3.
     h.core.process_proposal(p.clone()).await.unwrap();
-    assert_eq!(h.grades(), vec![1, 2]);
-    assert!(h.core.completed.contains(&p.header.id));
+    assert!(h.grades().is_empty());
+    assert!(!h.core.completed.contains(&p.header.id));
     assert_eq!(h.core.votes_aggregators[&p.header.id].echo_weight, 1);
     assert_eq!(h.core.votes_aggregators[&p.header.id].ready_weight, 0);
     let outgoing = h.outgoing();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].phase, GrbcPhase::Echo);
-    // Local commit feedback must not close the READY slot before peers receive
-    // our normal broadcast contribution.
-    h.core.process_committed(vec![p.block()]).await.unwrap();
     let echoes = votes(&p.header, GrbcPhase::Echo);
     h.core.process_grbc_vote(echoes[0].clone()).await.unwrap();
     h.core.process_grbc_vote(echoes[0].clone()).await.unwrap();
@@ -182,13 +190,13 @@ async fn own_proposal_delivers_immediately_and_still_supplies_peer_ready_votes()
     let outgoing = h.outgoing();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].phase, GrbcPhase::Ready);
-    assert!(h.grades().is_empty()); // No second local delivery.
+    assert_eq!(h.grades(), vec![1]);
     let ready = votes(&p.header, GrbcPhase::Ready);
     h.core.process_grbc_vote(ready[0].clone()).await.unwrap();
     h.core.process_grbc_vote(ready[1].clone()).await.unwrap();
     h.core.process_grbc_vote(ready[2].clone()).await.unwrap();
     assert_eq!(h.core.votes_aggregators[&p.header.id].ready_weight, 3);
-    assert!(h.grades().is_empty());
+    assert_eq!(h.grades(), vec![2]);
     assert!(h.outgoing().is_empty());
 }
 
@@ -231,16 +239,20 @@ async fn runtime_review_stored_self_progresses_while_a_remote_vote_is_waiting() 
                     .unwrap();
             }
         }
-        for expected in [1, 2] {
-            let (grade, id) = loop {
-                match events.recv().await.unwrap() {
-                    ConsensusMessage::GradeOne(c) => break (1, c.header.id),
-                    ConsensusMessage::GradeTwo(c) => break (2, c.header.id),
-                    _ => {}
+        storage
+            .notify_read(local_votes_key(&own.block().digest()))
+            .await
+            .unwrap();
+        let mut observed = HashSet::new();
+        for _ in 0..2 {
+            match events.recv().await.unwrap() {
+                ConsensusMessage::Observed(header) => {
+                    observed.insert(header.id);
                 }
-            };
-            assert_eq!((grade, id), (expected, own.header.id.clone()));
+                _ => panic!("Unqualified header emitted a grade"),
+            }
         }
+        assert!(observed.contains(&remote.header.id) && observed.contains(&own.header.id));
         assert!(outgoing.recv().await.unwrap().votes.is_empty());
         let mut seen = HashSet::new();
         while seen.len() < 2 {
@@ -254,7 +266,7 @@ async fn runtime_review_stored_self_progresses_while_a_remote_vote_is_waiting() 
     let result = tokio::time::timeout(Duration::from_secs(3), check).await;
     run.abort();
     let _ = run.await;
-    result.expect("Core must deliver own grades before the earlier vote queue drains");
+    result.expect("Core must persist the local ECHO even while an earlier vote is queued");
 }
 
 #[tokio::test]
@@ -317,9 +329,11 @@ async fn queue_invariant_paused_worker_cleanup_preserves_latest_round_without_bl
         for round in 1..=105 {
             p.header.round = round;
             resign(&mut p);
-            h.core.process_proposal(p.clone()).await.unwrap();
-            h.grades();
-            h.outgoing();
+            // Isolate the downstream cleanup consumer using the persisted header
+            // that accompanies this trusted commit callback.
+            crate::proposal_store::store_verified_proposal(&mut h.core.store, p.header.clone())
+                .await
+                .unwrap();
             h.core.process_committed(vec![p.block()]).await.unwrap();
             assert!(h._headers.try_recv().is_ok());
         }
@@ -348,7 +362,7 @@ async fn own_local_delivery_bypasses_a_full_vote_queue() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(h.grades(), vec![1, 2]);
+    assert!(h.grades().is_empty());
     assert_eq!(h.core.deferred_vote_blocks, 1);
     assert!(rx_votes.recv().await.unwrap().votes.is_empty());
     let run = tokio::spawn(async move { h.core.run().await });
@@ -367,11 +381,11 @@ async fn own_local_delivery_is_idempotent_and_rejects_a_second_round_variant() {
     let mut h = Harness::new("self_delivery_duplicate", 3);
     let p = proposal();
     h.core.process_proposal(p.clone()).await.unwrap();
-    assert_eq!(h.grades(), vec![1, 2]);
+    assert!(h.grades().is_empty());
     h.core.process_proposal(p.clone()).await.unwrap();
     assert!(h.grades().is_empty());
     let mut conflict = p.clone();
-    conflict.header.weak_edges.insert(Digest([42; 32]));
+    conflict.header.parents = conflict.header.parents.iter().take(3).cloned().collect();
     resign(&mut conflict);
     h.core.process_proposal(conflict.clone()).await.unwrap();
     assert!(h.grades().is_empty());
@@ -400,11 +414,11 @@ async fn own_commit_before_core_registration_still_votes_and_does_not_duplicate_
     assert_eq!(outgoing.len(), 2);
     assert_eq!(outgoing[0].phase, GrbcPhase::Echo);
     assert_eq!(outgoing[1].phase, GrbcPhase::Ready);
-    assert!(h.grades().iter().all(|grade| *grade != 2));
+    assert_eq!(h.grades(), vec![1]);
 }
 
 #[tokio::test]
-async fn runtime_review_early_commit_selects_both_own_voting_slots() {
+async fn early_commit_does_not_consume_the_local_grbc_slots() {
     let mut h = Harness::new("self_selected_votes", 3);
     let selected = proposal();
     let stored = crate::proposal_processor::prepare_proposal(
@@ -419,17 +433,8 @@ async fn runtime_review_early_commit_selects_both_own_voting_slots() {
         .process_committed(vec![selected.block()])
         .await
         .unwrap();
-    let mut other = selected.clone();
-    other.header.weak_edges.insert(Digest([42; 32]));
-    resign(&mut other);
-    h.core.process_proposal(other.clone()).await.unwrap();
-    for vote in votes(&other.header, GrbcPhase::Ready).into_iter().take(2) {
-        h.core.process_grbc_vote(vote).await.unwrap();
-    }
-    assert!(
-        h.outgoing().is_empty(),
-        "Both voting slots belong to the committed header"
-    );
+    assert!(h.grades().is_empty());
+    assert!(h.outgoing().is_empty());
     h.core.process_stored_proposal(stored).await.unwrap();
     for vote in votes(&selected.header, GrbcPhase::Echo).into_iter().take(2) {
         h.core.process_grbc_vote(vote).await.unwrap();
@@ -709,6 +714,12 @@ async fn complete_payloads_progress_across_rounds_using_local_finish_parents() {
             let grades = node.grades();
             assert_eq!(grades.iter().filter(|&&g| g == 1).count(), 4);
             assert_eq!(grades.iter().filter(|&&g| g == 2).count(), 4);
+            node.core
+                .process_consensus_command(ConsensusCommand::Accepted(
+                    proposals.iter().take(3).map(Proposal::block).collect(),
+                ))
+                .await
+                .unwrap();
             let (strong, _, _, finished_round) = node._parents.try_recv().unwrap();
             assert_eq!(finished_round, round);
             assert_eq!(strong.len(), 3);
@@ -779,6 +790,9 @@ async fn deduplicated_proposal_echoes_once_without_waiting_for_parents() {
     let mut child = proposal();
     child.header.round = 2;
     child.header.parents = parents.iter().map(|p| p.block().digest()).collect();
+    for parent in &parents {
+        h.supply_metadata(&parent.header).await;
+    }
     resign(&mut child);
     for _ in 0..2 {
         let guard = h.core.in_flight.track(&child.header);
@@ -802,83 +816,28 @@ async fn deduplicated_proposal_echoes_once_without_waiting_for_parents() {
 }
 
 #[tokio::test]
-async fn parent_quorum_metadata_is_not_loaded_before_echo() {
+async fn invalid_parent_quorum_does_not_emit_observation_or_echo() {
     let mut h = Harness::new("invalid_observation", 0);
     let mut p = proposal();
     p.header.parents = p.header.parents.iter().take(2).cloned().collect();
     resign(&mut p);
-    h.core.process_proposal(p).await.unwrap();
     assert!(matches!(
-        h.events.try_recv().unwrap(),
-        ConsensusMessage::Observed(_)
+        h.core.process_proposal(p).await,
+        Err(DagError::HeaderRequiresQuorum(_))
     ));
-    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
+    assert!(h.events.try_recv().is_err());
+    assert!(h.outgoing().is_empty());
 }
 
 #[tokio::test]
-async fn parent_round_metadata_is_not_loaded_before_echo() {
+async fn wrong_round_edge_does_not_emit_observation_or_echo() {
     let mut h = Harness::new("genesis_weak", 0);
     let mut p = proposal();
     let genesis = p.header.parents.iter().next().unwrap().clone();
     p.header.parents.remove(&genesis);
     p.header.weak_edges.insert(genesis);
     resign(&mut p);
-    h.core.process_proposal(p).await.unwrap();
-    assert!(matches!(
-        h.events.try_recv().unwrap(),
-        ConsensusMessage::Observed(_)
-    ));
-    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
-}
-
-#[tokio::test]
-async fn delayed_weak_edge_does_not_delay_or_repeat_echo() {
-    let mut h = Harness::new("delayed_weak", 0);
-    let dependency = proposal();
-    let mut p = proposal();
-    p.header.weak_edges.insert(dependency.block().digest());
-    resign(&mut p);
-    h.core.process_proposal(p.clone()).await.unwrap();
-    assert!(h.core.validated.contains(&p.header.id));
-    assert!(matches!(
-        h.events.try_recv().unwrap(),
-        ConsensusMessage::Observed(_)
-    ));
-    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
-    h.core
-        .store
-        .write(
-            dependency.block().digest().to_vec(),
-            bincode::serialize(&dependency.block()).unwrap(),
-        )
-        .await;
-    h.core.process_header(&p.header).await.unwrap();
-    assert!(h.events.try_recv().is_err());
-    assert!(h.outgoing().is_empty());
-}
-
-#[tokio::test]
-async fn delayed_virtual_edge_does_not_delay_or_repeat_echo() {
-    let mut h = Harness::new("delayed_virtual", 0);
-    let dependency = proposal();
-    let mut p = proposal();
-    p.header.virtual_edges.insert(dependency.block().digest());
-    resign(&mut p);
-    h.core.process_proposal(p.clone()).await.unwrap();
-    assert!(h.core.validated.contains(&p.header.id));
-    assert!(matches!(
-        h.events.try_recv().unwrap(),
-        ConsensusMessage::Observed(_)
-    ));
-    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
-    h.core
-        .store
-        .write(
-            proposal_header_key(&dependency.block().digest()),
-            bincode::serialize(&dependency.header).unwrap(),
-        )
-        .await;
-    h.core.process_header(&p.header).await.unwrap();
+    assert!(h.core.process_proposal(p).await.is_err());
     assert!(h.events.try_recv().is_err());
     assert!(h.outgoing().is_empty());
 }
@@ -917,7 +876,7 @@ async fn forged_vote_cannot_poison_the_authenticated_vote_buffer() {
 }
 
 #[tokio::test]
-async fn actual_commit_completes_a_stored_unregistered_proposal_without_votes() {
+async fn actual_commit_keeps_grbc_participation_for_a_stored_unregistered_proposal() {
     let mut h = Harness::new("commit_stored", 0);
     let p = proposal();
     let guard = h.core.in_flight.track(&p.header);
@@ -938,11 +897,11 @@ async fn actual_commit_completes_a_stored_unregistered_proposal_without_votes() 
         .process_consensus_command(ConsensusCommand::Cleanup(p.block()))
         .await
         .unwrap();
-    assert!(h.core.completed.contains(&p.header.id));
+    assert!(!h.core.completed.contains(&p.header.id));
     assert!(!h.core.validated.contains(&p.header.id));
     assert!(h.core.grade_one_certificates.is_empty());
-    assert!(h.core.pending_votes.is_empty());
-    assert!(h.core.missing_proposals.is_empty());
+    assert_eq!(h.core.pending_votes[&p.header.id].len(), 1);
+    assert!(h.outgoing().is_empty());
     assert!(h
         .core
         .store
@@ -962,14 +921,14 @@ async fn actual_commit_completes_a_stored_unregistered_proposal_without_votes() 
         }
     }
     h.core.retry_missing_proposals().await;
-    assert!(h.outgoing().is_empty());
-    assert!(
-        h.events.try_recv().is_err(),
-        "A commit must not fabricate GRBC grade events"
-    );
+    assert_eq!(h.grades(), vec![1, 2]);
+    let phases: Vec<_> = h.outgoing().into_iter().map(|v| v.phase).collect();
+    assert_eq!(phases, vec![GrbcPhase::Echo, GrbcPhase::Ready]);
+    assert!(h.core.pending_votes.is_empty());
+    assert!(h.core.missing_proposals.is_empty());
     assert!(h.core.cancel_handlers.is_empty());
     assert!(!h.core.in_flight.contains(&p.block().digest()));
-    // Commitment closes the voting slot even though no local vote was needed.
+    // The completed GRBC instance closes its voting slot.
     let mut conflicting = p.clone();
     let bytes = vec![7, 8, 9];
     let digest = crate::messages::batch_digest(&bytes);
@@ -1053,11 +1012,21 @@ async fn committed_parent_batch_counts_with_grbc_once_without_gating_child_echo(
         .process_consensus_command(ConsensusCommand::CleanupBatch(committed.clone()))
         .await
         .unwrap();
+    assert!(
+        h._parents.try_recv().is_err(),
+        "Commit feedback does not create DAG acceptance"
+    );
+    assert!(h.grades().is_empty());
+    let proposals: Vec<_> = parents.iter().map(Proposal::block).collect();
+    h.core
+        .process_consensus_command(ConsensusCommand::Accepted(proposals.clone()))
+        .await
+        .unwrap();
     let (strong, _, _, round) = h._parents.try_recv().unwrap();
     assert_eq!(round, 1);
     assert_eq!(strong.len(), 3);
     assert!(h.grades().is_empty());
-    assert!(h.outgoing().is_empty());
+    h.outgoing();
     assert_eq!(
         *h.cleanup.borrow_and_update(),
         committed.iter().map(Certificate::round).max().unwrap()
@@ -1083,7 +1052,7 @@ async fn committed_parent_batch_counts_with_grbc_once_without_gating_child_echo(
         .unwrap();
     assert!(
         h._parents.try_recv().is_err(),
-        "Repeated commit must not count parents twice"
+        "Repeated acceptance must not count parents twice"
     );
     assert!(h.outgoing().is_empty());
 }
@@ -1164,7 +1133,7 @@ async fn late_commit_after_gc_releases_dependencies_without_reviving_old_state()
     assert!(h.core.completed.is_empty());
     assert!(h.core.last_voted.is_empty());
     assert!(h.core.last_ready.is_empty());
-    assert!(h.core.weak_edge_candidates.is_empty());
+    assert!(h.core.accepted.is_empty());
     assert!(h._parents.try_recv().is_err());
     assert!(h._headers.try_recv().is_ok());
     // Repeated data and votes below that boundary cannot restart broadcasting.
@@ -1203,13 +1172,14 @@ async fn commit_feedback_is_serviced_inside_a_hot_vote_burst() {
         .process_primary_burst(Some(PrimaryMessage::GrbcVoteBatch(batch)))
         .await
         .unwrap();
-    assert!(h.core.completed.contains(&p.header.id));
-    assert!(h.core.pending_votes.is_empty());
-    assert!(h.core.cancel_handlers.is_empty());
+    assert!(!h.core.completed.contains(&p.header.id));
+    assert!(!h.core.validated.contains(&p.header.id));
+    assert_eq!(h.core.pending_votes[&p.header.id].len(), 1);
     assert_eq!(*h.cleanup.borrow_and_update(), p.header.round);
     assert!(h.core.vote_batch.len() > 0);
     h.core.process_stored_proposal(stored).await.unwrap();
-    assert!(h.outgoing().is_empty());
+    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
+    assert!(h.core.pending_votes.is_empty());
 }
 
 #[tokio::test]
@@ -1504,69 +1474,262 @@ async fn proposal_completed_during_a_vote_burst_is_serviced_by_the_next_burst() 
 }
 
 #[tokio::test]
-async fn no_wait_grbc_aggregates_distinct_voters_with_missing_dependencies() {
+async fn grbc_checks_signed_edge_metadata_without_waiting_for_parent_finish() {
     for edge in ["strong", "weak", "virtual"] {
-        let mut h = Harness::new(&format!("no_wait_{}", edge), 0);
+        let mut h = Harness::new(&format!("metadata_{}", edge), 0);
+        let parent_headers = crate::common::headers();
+        for parent in &parent_headers {
+            h.supply_metadata(parent).await;
+        }
         let mut p = proposal();
+        p.header.round = 2;
+        p.header.parents = parent_headers
+            .iter()
+            .take(3)
+            .map(|parent| {
+                Proposal {
+                    header: parent.clone(),
+                }
+                .block()
+                .digest()
+            })
+            .collect();
         match edge {
-            "strong" => p.header.parents = (40..43).map(|n| Digest([n; 32])).collect(),
             "weak" => {
-                p.header.weak_edges.insert(Digest([43; 32]));
+                p.header
+                    .weak_edges
+                    .insert(Certificate::genesis(&committee())[0].digest());
             }
-            _ => {
-                p.header.virtual_edges.insert(Digest([44; 32]));
+            "virtual" => {
+                p.header.virtual_edges.insert(
+                    Proposal {
+                        header: parent_headers[3].clone(),
+                    }
+                    .block()
+                    .digest(),
+                );
             }
+            _ => {}
         }
         resign(&mut p);
         h.core.process_proposal(p.clone()).await.unwrap();
-        let outgoing = h.outgoing();
-        assert_eq!(
-            outgoing.len(),
-            1,
-            "ECHO must not wait for {} dependencies",
-            edge
-        );
-        assert_eq!(outgoing[0].phase, GrbcPhase::Echo);
+        assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
+        assert!(matches!(
+            h.events.try_recv().unwrap(),
+            ConsensusMessage::Observed(_)
+        ));
         assert!(h.grades().is_empty());
 
         let echoes = votes(&p.header, GrbcPhase::Echo);
-        h.core.process_grbc_vote(echoes[3].clone()).await.unwrap();
-        h.core.process_grbc_vote(echoes[3].clone()).await.unwrap();
+        h.core.process_grbc_vote(echoes[2].clone()).await.unwrap();
+        h.core.process_grbc_vote(echoes[2].clone()).await.unwrap();
         assert!(
             h.grades().is_empty(),
             "Duplicate signer cannot supply quorum"
         );
         h.core.process_grbc_vote(echoes[1].clone()).await.unwrap();
         assert_eq!(h.grades(), vec![1]);
-        let outgoing = h.outgoing();
-        assert_eq!(outgoing.len(), 1);
-        assert_eq!(outgoing[0].phase, GrbcPhase::Ready);
+        assert_eq!(h.outgoing()[0].phase, GrbcPhase::Ready);
 
         let ready = votes(&p.header, GrbcPhase::Ready);
-        h.core.process_grbc_vote(ready[3].clone()).await.unwrap();
-        h.core.process_grbc_vote(ready[3].clone()).await.unwrap();
+        h.core.process_grbc_vote(ready[2].clone()).await.unwrap();
+        h.core.process_grbc_vote(ready[2].clone()).await.unwrap();
         assert!(!h.core.completed.contains(&p.header.id));
         h.core.process_grbc_vote(ready[1].clone()).await.unwrap();
         assert_eq!(h.grades(), vec![2]);
         assert!(h.core.completed.contains(&p.header.id));
-        assert!(
-            h._headers.try_recv().is_err(),
-            "GRBC must not queue dependency waits"
-        );
+        assert!(h._headers.try_recv().is_err());
     }
 }
 
 #[tokio::test]
-async fn no_wait_committed_quorum_advances_without_local_dependencies() {
-    let mut h = Harness::new("no_wait_advance", 0);
+async fn consensus_requested_old_header_is_observed_without_reopening_grbc() {
+    let mut h = Harness::new("old_header_recovery", 0);
+    let proposal = proposal();
+    let stored = crate::proposal_processor::prepare_proposal(
+        proposal.clone(),
+        committee(),
+        &mut h.core.store,
+        None,
+    )
+    .await
+    .unwrap();
+    h.core.gc_round = proposal.header.round + 1;
+    h.core
+        .synchronizer
+        .edges
+        .request_recovery(&proposal.block().digest());
+    h.core.process_stored_proposal(stored).await.unwrap();
+
+    assert!(matches!(
+        h.events.try_recv().unwrap(),
+        ConsensusMessage::Recovered(header) if header == proposal.header
+    ));
+    assert!(h.events.try_recv().is_err());
+    assert!(!h.core.proposal_headers.contains_key(&proposal.header.id));
+    assert!(!h.core.validated.contains(&proposal.header.id));
+    assert!(!h.core.completed.contains(&proposal.header.id));
+    assert!(h.core.last_voted.is_empty());
+    assert!(h.core.last_ready.is_empty());
+    assert!(h.outgoing().is_empty());
+    assert!(!h
+        .core
+        .synchronizer
+        .edges
+        .recovery_requested(&proposal.block().digest()));
+}
+
+#[tokio::test]
+async fn old_recovery_requests_missing_signed_ancestors_recursively() {
+    let mut h = Harness::new("old_recovery_ancestors", 0);
+    let ancestors = crate::common::headers();
+    let mut root = proposal();
+    root.header.round = 2;
+    root.header.parents = ancestors
+        .iter()
+        .take(3)
+        .map(|header| {
+            Proposal {
+                header: header.clone(),
+            }
+            .block()
+            .digest()
+        })
+        .collect();
+    resign(&mut root);
+
+    let stored = crate::proposal_processor::prepare_proposal(
+        root.clone(),
+        committee(),
+        &mut h.core.store,
+        None,
+    )
+    .await
+    .unwrap();
+    let root_digest = root.block().digest();
+    let ancestor_digests: Vec<_> = root.header.parents.iter().cloned().collect();
+    h.core.gc_round = 3;
+    h.core.synchronizer.edges.request_recovery(&root_digest);
+    h.core.process_stored_proposal(stored).await.unwrap();
+
+    assert!(h.core.pending_headers.contains_key(&root_digest));
+    assert!(h.core.synchronizer.edges.recovery_requested(&root_digest));
+    for digest in ancestor_digests {
+        assert!(
+            h.core.synchronizer.edges.recovery_requested(&digest),
+            "a missing signed ancestor must be eligible for exact-digest recovery"
+        );
+    }
+    assert!(h.events.try_recv().is_err());
+    assert!(h.outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn old_disk_metadata_recovers_across_rounds_and_gc() {
+    let mut h = Harness::new("disk_metadata_gc", 0);
+    let mut row = crate::common::headers();
+    row.truncate(3);
+    for round in 1..=2 {
+        for header in &row {
+            crate::proposal_store::store_verified_proposal(&mut h.core.store, header.clone())
+                .await
+                .unwrap();
+        }
+        let parents: BTreeSet<_> = row.iter().map(Header::block_digest).collect();
+        for header in &mut row {
+            let mut next = Proposal {
+                header: header.clone(),
+            };
+            next.header.round = round + 1;
+            next.header.parents = parents.clone();
+            resign(&mut next);
+            *header = next.header;
+        }
+    }
+
+    let root = row.remove(0);
+    let digest = root.block_digest();
+    h.core.gc_round = 4;
+    h.core.synchronizer.edges.request_recovery(&digest);
+    h.core.process_received_header(root.clone()).await.unwrap();
+    assert!(h.core.pending_headers.contains_key(&digest));
+    assert_eq!(h.core.disk_metadata.len(), 3);
+    while let Some(parent) = h.core.disk_metadata.pop_front() {
+        // Only the root still has a recovery lease. Its ongoing structural
+        // check must pin the completed siblings across GC on its own.
+        h.core
+            .synchronizer
+            .edges
+            .finish_recovery(&parent.block_digest());
+        h.core
+            .process_stored_proposal(StoredProposalHeader::Metadata(parent))
+            .await
+            .unwrap();
+        h.core.clean_edge_metadata(4);
+        h.core.resume_metadata_waiters().await.unwrap();
+    }
+    assert!(
+        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Recovered(header) if header == root)
+    );
+    assert!(h.events.try_recv().is_err());
+    assert!(h.outgoing().is_empty());
+    assert!(h.core.pending_headers.is_empty());
+}
+
+#[tokio::test]
+async fn missing_signed_parent_metadata_defers_only_that_header_until_repair() {
+    let mut h = Harness::new("metadata_repair", 0);
+    let parents = crate::common::headers();
+    let mut child = proposal();
+    child.header.round = 2;
+    child.header.parents = parents
+        .iter()
+        .take(3)
+        .map(|parent| {
+            Proposal {
+                header: parent.clone(),
+            }
+            .block()
+            .digest()
+        })
+        .collect();
+    resign(&mut child);
+    let child_digest = child.block().digest();
+    assert!(h.core.synchronizer.edges.request_if_missing(&child_digest));
+    h.core.process_proposal(child.clone()).await.unwrap();
+    assert!(h.core.synchronizer.edges.requested(&child_digest));
+    assert!(h.core.synchronizer.edges.take_arrivals().is_empty());
+    assert!(!h.core.proposal_headers.contains_key(&child.header.id));
+    assert!(h.outgoing().is_empty());
+    assert!(h.events.try_recv().is_err());
+
+    for parent in parents.iter().take(2) {
+        h.supply_metadata(parent).await;
+    }
+    h.core.resume_metadata_waiters().await.unwrap();
+    assert!(h.outgoing().is_empty());
+
+    h.supply_metadata(&parents[2]).await;
+    h.core.resume_metadata_waiters().await.unwrap();
+    assert!(h.core.proposal_headers.contains_key(&child.header.id));
+    assert_eq!(
+        h.core.synchronizer.edges.take_arrivals(),
+        vec![child_digest]
+    );
+    assert_eq!(h.outgoing()[0].phase, GrbcPhase::Echo);
+    assert!(matches!(
+        h.events.try_recv().unwrap(),
+        ConsensusMessage::Observed(_)
+    ));
+}
+
+#[tokio::test]
+async fn accepted_parent_quorum_advances_without_commit_feedback() {
+    let mut h = Harness::new("accepted_advance", 0);
     let mut blocks = Vec::new();
     for (author, _) in keys().into_iter().take(3) {
         let mut p = proposal();
         p.header.author = author;
-        p.header.round = 3;
-        p.header.parents = (40..43).map(|n| Digest([n; 32])).collect();
-        p.header.weak_edges.insert(Digest([43; 32]));
-        p.header.virtual_edges.insert(Digest([44; 32]));
         resign(&mut p);
         crate::proposal_store::store_verified_proposal(&mut h.core.store, p.header.clone())
             .await
@@ -1574,31 +1737,30 @@ async fn no_wait_committed_quorum_advances_without_local_dependencies() {
         blocks.push(p.block());
     }
     h.core
-        .process_committed(blocks[..2].to_vec())
+        .process_consensus_command(ConsensusCommand::Accepted(blocks[..2].to_vec()))
         .await
         .unwrap();
     assert!(
         h._parents.try_recv().is_err(),
-        "Round advance still requires distinct authors' quorum"
+        "Two accepted authors are below quorum"
     );
     h.core
-        .process_committed(vec![blocks[0].clone()])
+        .process_consensus_command(ConsensusCommand::Accepted(vec![blocks[0].clone()]))
         .await
         .unwrap();
     assert!(
         h._parents.try_recv().is_err(),
-        "Duplicate block cannot supply quorum"
+        "Duplicate accepted block cannot supply quorum"
     );
     h.core
-        .process_committed(vec![blocks[2].clone()])
+        .process_consensus_command(ConsensusCommand::Accepted(vec![blocks[2].clone()]))
         .await
         .unwrap();
-    let (parents, _, _, round) = h
-        ._parents
-        .try_recv()
-        .expect("Completed quorum must advance without its local dependencies");
-    assert_eq!(round, 3);
+    let (parents, weak, virtual_edges, round) = h._parents.try_recv().unwrap();
+    assert_eq!(round, 1);
     assert_eq!(parents.len(), 3);
+    assert!(weak.is_empty());
+    assert!(virtual_edges.is_empty());
 }
 
 #[tokio::test]
