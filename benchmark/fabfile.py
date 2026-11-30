@@ -202,10 +202,14 @@ def kill(ctx):
         Print.error(e)
 
 
-@task
-def logs(ctx):
-    ''' Print a summary of the logs '''
+@task(help={
+    'directory': 'Directory containing the saved client, primary and worker logs.',
+    'orca-window': 'Use the original Orca summary, including its saved clock window.',
+})
+def logs(ctx, directory='./logs', orca_window=False):
+    """Recompute a benchmark summary from saved logs."""
     try:
-        print(LogParser.process('./logs', faults='?').result())
+        parser = LogParser.process(directory, faults='?', use_clock_plan=orca_window)
+        print(parser.result(orca_window=orca_window))
     except ParseError as e:
-        Print.error(BenchError('Failed to parse logs', e))
+        raise Exit(f'Failed to parse logs: {e}', code=2) from e

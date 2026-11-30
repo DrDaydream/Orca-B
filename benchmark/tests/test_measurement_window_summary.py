@@ -51,9 +51,40 @@ class MeasurementWindowSummaryTests(unittest.TestCase):
         self.assertEqual(e2e['release_to_final']['count'], 2)
         self.assertEqual(e2e['release_to_final']['p50_ms'], 3000)
         self.assertEqual(e2e['release_to_final']['p99_ms'], 3500)
-        self.assertIn('Consensus TPS: 0.833 tx/s', parser.result())
-        self.assertIn('End-to-end latency P99: 3,500.000 ms', parser.result())
+        self.assertIn('Consensus TPS: 0.833 tx/s', parser.result(orca_window=True))
+        self.assertIn('End-to-end latency P99: 3,500.000 ms', parser.result(orca_window=True))
         self.assertIn('Consensus TPS: 0.833 tx/s', format_clock_metrics(metrics))
+
+    def test_bullshark_report_uses_observed_span_and_earliest_final_commits(self):
+        first = primary({'batchA=': 4_000_000, 'batchB=': 8_600_000})
+        first = first.replace(f'@ {EPOCH_US // 1000 + 8600} ',
+                              f'@ {EPOCH_US // 1000 + 3500} ')
+        first += line(EPOCH_US + 500_000, 'Created B1(author) -> batchA=')
+        first += line(EPOCH_US + 2_500_000, 'Created B1(author) -> batchB=')
+        self.write_primary(0, first)
+        self.write_primary(1, primary({'batchA=': 5_000_000, 'batchB=': 8_500_000}))
+        (self.root / 'measurement-window.json').unlink()
+
+        parser = LogParser.process(str(self.root), use_clock_plan=False)
+        report = parser.result()
+        self.assertIn('Summary calculation: Bullshark', report)
+        self.assertIn('Consensus duration: 8.000 s', report)
+        self.assertIn('Consensus TPS: 0 tx/s', report)
+        self.assertIn('Consensus BPS: 38 B/s', report)
+        self.assertIn('Consensus latency P99: 6,000 ms', report)
+        self.assertIn('End-to-end duration: 8.500 s', report)
+        self.assertIn('End-to-end TPS: 0 tx/s', report)
+        self.assertIn('End-to-end BPS: 35 B/s', report)
+        self.assertIn('End-to-end latency: 4,250 ms', report)
+        self.assertIn('End-to-end latency P50: 3,000 ms', report)
+        self.assertIn('End-to-end latency P99: 5,500 ms', report)
+
+        saved = self.root / 'result.txt'
+        parser.print(str(saved))
+        self.assertEqual(saved.read_text(), report)
+        data = json.loads(saved.with_suffix('.txt.metrics.jsonl').read_text())
+        self.assertAlmostEqual(data['bullshark_summary']['end_to_end']['tps'], 3 / 8.5)
+        self.assertEqual(data['bullshark_summary']['end_to_end']['latency']['p99_ms'], 5500)
 
     def test_counts_starts_inputs_and_decisions_independently_per_replica_round(self):
         first = primary({'batchB=': 6_000_000})
@@ -119,7 +150,7 @@ class MeasurementWindowSummaryTests(unittest.TestCase):
                 (8_000_000, 'Commit rule stats leader round-3 rule 3 outcome skip blocks 0')):
             log += line(EPOCH_US + at, message)
         self.write_primary(0, log)
-        report = self.parser().result()
+        report = self.parser().result(orca_window=True)
         self.assertIn('All committed headers latency: 2,000.000 ms', report)
         self.assertIn('Rule 2 leader ratio: 100.00%', report)
         self.assertIn('Rule 3 skip leader ratio: 0.00%', report)
@@ -133,7 +164,7 @@ class MeasurementWindowSummaryTests(unittest.TestCase):
         self.assertIsNone(window['end_to_end']['release_to_final']['p50_ms'])
         self.assertEqual(window['aba']['starts'], 0)
         self.assertEqual(window['aba']['decisions'], 0)
-        self.assertIn('ABA maximum duration: N/A ms', parser.result())
+        self.assertIn('ABA maximum duration: N/A ms', parser.result(orca_window=True))
 
     def test_excluded_replica_cannot_supply_rule_ready_or_aba_events(self):
         self.write_primary(2, primary({'batchB=': 4_000_000}) +

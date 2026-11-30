@@ -75,8 +75,8 @@ class SilentStatisticsTests(unittest.TestCase):
         self.assertEqual(metrics['source_pairs'], 10)
         self.assertEqual(parser.committee_size, 10)
         self.assertEqual(parser.workers, 1)
-        self.assertIn('End-to-end latency: 3,500.000 ms', parser.result())
-        self.assertIn('Excluded A1 silent replica IDs: 0,1,2', parser.result())
+        self.assertIn('End-to-end latency: 3,500.000 ms', parser.result(orca_window=True))
+        self.assertIn('Excluded A1 silent replica IDs: 0,1,2', parser.result(orca_window=True))
 
     def test_saved_population_prevents_silent_replica_from_lowering_latency(self):
         write_logs(self.root, [1, 4, 4, 4])
@@ -107,7 +107,7 @@ class SilentStatisticsTests(unittest.TestCase):
         comparison = parser.comparison_metrics(100)
         self.assertIsNone(comparison['final_e2e_mean_ms'])
         self.assertEqual(comparison['sample_unfinished'], 4)
-        self.assertIn('End-to-end latency: N/A ms', parser.result())
+        self.assertIn('End-to-end latency: N/A ms', parser.result(orca_window=True))
 
     def test_explicit_ids_use_launch_ids_not_lexicographic_log_positions(self):
         write_logs(self.root, [4, 4, 1, 4, 4, 4, 4, 4, 4, 4, 1, 4])

@@ -307,8 +307,10 @@ class ClockMeasurementTests(unittest.TestCase):
             report = root / 'result.txt'
             parser.print(str(report))
             jsonl = json.loads(Path(str(report) + '.metrics.jsonl').read_text())
+            summary = jsonl.pop('bullshark_summary')
             self.assertEqual(jsonl, saved)
-            self.assertIn('End-to-end latency: 3,500.000 ms', report.read_text())
+            self.assertEqual(summary['end_to_end']['seconds'], 8)
+            self.assertIn('End-to-end latency: 3,000 ms', report.read_text())
 
     def test_malformed_saved_plan_is_rejected_by_process(self):
         with tempfile.TemporaryDirectory() as directory:

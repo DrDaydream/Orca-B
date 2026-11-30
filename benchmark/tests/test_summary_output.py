@@ -36,7 +36,7 @@ class SummaryOutputTests(unittest.TestCase):
 
     def summary(self):
         return LogParser.process(str(self.root), adversary={
-            'mode': 'none', 'byzantine_ids': []}).result()
+            'mode': 'none', 'byzantine_ids': []}).result(orca_window=True)
 
     def check_comparison_output(self):
         parser = LogParser.process(str(self.root))
@@ -92,7 +92,7 @@ class SummaryOutputTests(unittest.TestCase):
     def test_a3_reports_noncontiguous_byzantine_authority_ids(self):
         write_logs(self.root, [1, 4, 2, 3])
         report = LogParser.process(str(self.root), adversary={
-            'mode': 'targeted', 'byzantine_ids': [2, 0]}).result()
+            'mode': 'targeted', 'byzantine_ids': [2, 0]}).result(orca_window=True)
         self.assertIn('Adversary mode: A3 (targeted)', report)
         self.assertIn('Byzantine authority IDs: [0, 2]', report)
 

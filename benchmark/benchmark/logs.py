@@ -117,7 +117,7 @@ class LogParser:
             raise ParseError(f'Failed to parse workers\' logs: {e}')
         sizes, self.received_samples, workers_ips = zip(*results)
         self.sizes = {
-            k: v for x in sizes for k, v in x.items() if k in self.commits
+            k: v for x in sizes for k, v in x.items() if k in self.commits or k in self.final_commits
         }
 
         # Observational statistics keep final commit times per replica.
@@ -480,6 +480,76 @@ class LogParser:
                     latency += [self.final_commits[batch_id] - sent[tx_id]]
         return mean(latency) if latency else 0
 
+    def bullshark_metrics(self):
+        """Compute the shared Summary fields from observed log times."""
+        commits = {
+            batch: stamp / 1_000_000
+            for batch, stamp in self._merge_results(
+                replica.items() for replica in self.measurements.final).items()
+        }
+        if len(set(self.size)) != 1 or self.size[0] <= 0:
+            raise ParseError('Bullshark summary requires equal positive transaction sizes')
+        byte_count = sum(size for batch, size in self.sizes.items() if batch in commits)
+        end = max(commits.values(), default=0)
+        consensus = [at - self.proposals[batch] for batch, at in commits.items()
+                     if batch in self.proposals]
+        e2e = []
+        for sent, received in zip(self.sent_samples, self.received_samples):
+            for ident, batch in received.items():
+                if batch in commits:
+                    if ident not in sent:
+                        raise ParseError(f'Committed sample {ident} is missing its client send timestamp')
+                    e2e.append(commits[batch] - sent[ident])
+
+        def summarize(start, samples):
+            duration = end - start if commits and start is not None else 0
+            bps = byte_count / duration if duration else 0
+            ordered = sorted(samples)
+            n = len(ordered)
+            return {
+                'seconds': duration,
+                'tps': bps / self.size[0],
+                'bps': bps,
+                'sample_count': n,
+                'latency': {
+                    'mean_ms': mean(ordered) * 1_000 if n else 0,
+                    'p50_ms': ordered[(50 * n - 1) // 100] * 1_000 if n else None,
+                    'p99_ms': ordered[(99 * n - 1) // 100] * 1_000 if n else None,
+                },
+            }
+
+        # Missing proposals leave the consensus metrics unavailable; the client
+        # start and final commit logs still suffice for the E2E metrics.
+        consensus_metrics = (
+            summarize(min(self.proposals.values(), default=None), consensus)
+            if len(consensus) == len(commits) else None
+        )
+        return {
+            'final_batches': len(commits),
+            'consensus': consensus_metrics,
+            'end_to_end': summarize(min(self.start), e2e),
+        }
+
+    @staticmethod
+    def _bullshark_result_lines(label, metrics):
+        if metrics is None:
+            return [
+                f' {label} {name}: N/A'
+                for name in ('duration', 'TPS', 'BPS', 'latency', 'latency P50', 'latency P99')
+            ]
+        latency = metrics['latency']
+        lines = [
+            f" {label} duration: {metrics['seconds']:,.3f} s",
+            f" {label} TPS: {round(metrics['tps']):,} tx/s",
+            f" {label} BPS: {round(metrics['bps']):,} B/s",
+            f" {label} latency: {round(latency['mean_ms']):,} ms",
+        ]
+        for percentile in (50, 99):
+            value = latency[f'p{percentile}_ms']
+            formatted = f'{round(value):,} ms' if value is not None else 'N/A'
+            lines.append(f' {label} latency P{percentile}: {formatted}')
+        return lines
+
     def comparison_metrics(self, duration):
         """First-replica final commits in [first client Start, Start + duration).
 
@@ -597,7 +667,7 @@ class LogParser:
             block_ratios.append(100 * blocks / block_total if block_total else None)
         return leader_ratios, block_ratios
 
-    def result(self):
+    def result(self, *, orca_window=False):
         def display(value, digits=3):
             return f'{value:,.{digits}f}' if value is not None else 'N/A'
 
@@ -655,10 +725,33 @@ class LogParser:
             clock_lines = [
                 f" Run ID: {clock['run_id']}",
                 f" Clocked measurement window: {duration:.3f} s [{plan['start_us']}, {plan['end_us']}) UTC us",
-                " Consensus TPS uses distinct rule-ready batches. E2E TPS averages replica final commits.",
+                " Orca diagnostics use the fixed measurement window.",
                 f" E2E releases and final commits inside window: "
                 f"{final['matched_samples']}/{final['selected_samples']} matched observations",
             ]
+
+        if orca_window:
+            execution_time = f'{duration:g} s' if duration is not None else 'N/A s'
+            consensus_lines = [
+                f' Consensus TPS: {display(consensus_tps)} tx/s',
+                f' Consensus BPS: {display(consensus_bps)} B/s',
+                f" Consensus latency: {display(consensus['mean_ms'])} ms",
+                f" Consensus latency P50: {display(consensus['p50_ms'])} ms",
+                f" Consensus latency P99: {display(consensus['p99_ms'])} ms",
+            ]
+            e2e_lines = [
+                f' End-to-end TPS: {display(e2e_tps)} tx/s',
+                f' End-to-end BPS: {display(e2e_bps)} B/s',
+                f' End-to-end latency: {display(e2e_mean)} ms',
+                f' End-to-end latency P50: {display(e2e_p50)} ms',
+                f' End-to-end latency P99: {display(e2e_p99)} ms',
+            ]
+        else:
+            summary = self.bullshark_metrics()
+            execution_time = f"{round(summary['end_to_end']['seconds']):,} s"
+            clock_lines.insert(0, ' Summary calculation: Bullshark')
+            consensus_lines = self._bullshark_result_lines('Consensus', summary['consensus'])
+            e2e_lines = self._bullshark_result_lines('End-to-end', summary['end_to_end'])
 
         config = self.configs[0]
         lines = [
@@ -675,7 +768,7 @@ class LogParser:
             f' Collocate primary and workers: {self.collocate}',
             f' Input rate: {sum(self.rate):,} tx/s',
             f' Transaction size: {self.size[0]:,} B',
-            f' Execution time: {duration:g} s' if duration is not None else ' Execution time: N/A s',
+            f' Execution time: {execution_time}',
             *clock_lines, '',
             f" Header size: {config['header_size']:,} B",
             f" Max header delay: {config['max_header_delay']:,} ms",
@@ -685,11 +778,7 @@ class LogParser:
             f" batch size: {config['batch_size']:,} B",
             f" Max batch delay: {config['max_batch_delay']:,} ms",
             '', ' + RESULTS:',
-            f' Consensus TPS: {display(consensus_tps)} tx/s',
-            f' Consensus BPS: {display(consensus_bps)} B/s',
-            f" Consensus latency: {display(consensus['mean_ms'])} ms",
-            f" Consensus latency P50: {display(consensus['p50_ms'])} ms",
-            f" Consensus latency P99: {display(consensus['p99_ms'])} ms",
+            *consensus_lines,
         ]
         for label, seconds in zip(('Leader commit latency', 'Non-leader commit latency',
                                    'All committed headers latency', 'Leader commit interval',
@@ -709,15 +798,7 @@ class LogParser:
             sent = traffic[f'{prefix}_sent_bytes_per_second']
             equivalent = traffic[f'{prefix}_equivalent_tx_per_second']
             lines.append(f' {label}: {display(sent)} B/s ({display(equivalent)} tx/s equivalent)')
-        lines.extend([
-            '',
-            f' End-to-end TPS: {display(e2e_tps)} tx/s',
-            f' End-to-end BPS: {display(e2e_bps)} B/s',
-            f' End-to-end latency: {display(e2e_mean)} ms',
-            f' End-to-end latency P50: {display(e2e_p50)} ms',
-            f' End-to-end latency P99: {display(e2e_p99)} ms',
-            '-----------------------------------------', '',
-        ])
+        lines.extend(['', *e2e_lines, '-----------------------------------------', ''])
         return '\n'.join(lines)
 
     def print(self, filename):
@@ -729,16 +810,18 @@ class LogParser:
         from json import dump
         with open(filename + '.metrics.jsonl', 'a', encoding='utf-8') as output:
             metrics = self.clock_metrics() if self.measurement_plan is not None else self.measurement_metrics()
+            metrics['bullshark_summary'] = self.bullshark_metrics()
             dump(metrics, output, allow_nan=False)
             output.write('\n')
 
     @classmethod
-    def process(cls, directory, faults=0, adversary=None, committee_size=None):
+    def process(cls, directory, faults=0, adversary=None, committee_size=None, *,
+                use_clock_plan=True):
         assert isinstance(directory, str)
 
         plan_path = Path(directory) / 'measurement-window.json'
         plan = None
-        if plan_path.exists():
+        if use_clock_plan and plan_path.exists():
             try:
                 plan = validate_clock_plan(json.loads(plan_path.read_text(encoding='utf-8')))
             except (OSError, ValueError, TypeError) as error:
@@ -817,9 +900,9 @@ class LogParser:
             with open(filename, 'r') as f:
                 workers += [f.read()]
 
-        if plan is not None and not all((clients, primaries, workers)):
-            raise ParseError('Missing client, primary, or worker logs for the clocked measurement')
-        if plan is None and any('Benchmark clock ' in log for log in clients):
+        if not all((clients, primaries, workers)):
+            raise ParseError('Missing client, primary, or worker logs')
+        if use_clock_plan and plan is None and any('Benchmark clock ' in log for log in clients):
             raise ParseError('Clocked client logs require measurement-window.json')
         result = cls(clients, primaries, workers, faults=faults,
                      primary_ids=primary_ids, excluded_primary_ids=excluded)
