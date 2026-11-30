@@ -7,8 +7,14 @@ pub(super) struct Admission {
     pub(super) finalized_prefix: Round,
     pub(super) newly_accepted: Vec<Certificate>,
     pub(super) parents: HashMap<Digest, HashSet<Digest>>,
-    headers: HashMap<Digest, HashSet<Digest>>,
-    virtual_leaders: HashMap<(Round, PublicKey), HashSet<Digest>>,
+    // Only virtual edges authenticated as pointing to the preceding round's
+    // designated leader are reported by primary.
+    virtual_leader_targets: HashMap<Digest, Vec<Digest>>,
+    // Preserve first observation of a leader across GC until formal admission
+    // supplies the permanent record in positions.
+    observed_leaders: HashSet<Digest>,
+    children_by_target: HashMap<Digest, HashSet<Digest>>,
+    targets_by_child: HashMap<Digest, HashSet<Digest>>,
     forced: HashSet<Digest>,
     pub(super) requests: HashMap<Digest, (Round, Instant)>,
     pub(super) authorities: Vec<PublicKey>,
@@ -34,8 +40,10 @@ impl Admission {
             finalized_prefix: 0,
             newly_accepted: Vec::new(),
             parents: HashMap::new(),
-            headers: HashMap::new(),
-            virtual_leaders: HashMap::new(),
+            virtual_leader_targets: HashMap::new(),
+            observed_leaders: HashSet::new(),
+            children_by_target: HashMap::new(),
+            targets_by_child: HashMap::new(),
             forced: HashSet::new(),
             requests: HashMap::new(),
             validity: (authorities.len() as Stake + 2) / 3,
@@ -43,18 +51,95 @@ impl Admission {
             authorities,
         }
     }
+    fn prune_virtual_targets(&mut self) {
+        let positions = &self.positions;
+        let seen = &self.observed_leaders;
+        // A previously observed parent can be delivered at a higher GRBC grade
+        // after body GC. Keep its small sidecar until its targets are resolved.
+        self.virtual_leader_targets.retain(|_, targets| {
+            targets.retain(|target| !seen.contains(target) && !positions.contains_key(target));
+            !targets.is_empty()
+        });
+    }
 }
 
 impl State {
+    pub(super) fn prune_virtual_admission(&mut self) {
+        self.admission.prune_virtual_targets();
+        let superseded: Vec<_> = self
+            .admission
+            .targets_by_child
+            .keys()
+            .filter(|digest| {
+                self.observed.get(*digest).map_or(true, |block| {
+                    self.admission
+                        .accepted_slots
+                        .contains_key(&(block.round(), block.origin()))
+                })
+            })
+            .cloned()
+            .collect();
+        for child in superseded {
+            self.cancel_virtual_wait(&child);
+        }
+    }
+
+    pub(super) fn record_virtual_leader_targets(&mut self, parent: Digest, targets: Vec<Digest>) {
+        self.admission
+            .virtual_leader_targets
+            .entry(parent)
+            .or_insert(targets);
+    }
+
+    fn release_virtual_waiters(&mut self, target: &Digest) {
+        if let Some(children) = self.admission.children_by_target.remove(target) {
+            for child in children {
+                if let Some(missing) = self.admission.targets_by_child.get_mut(&child) {
+                    missing.remove(target);
+                    if missing.is_empty() {
+                        self.promotion_queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn wake_on_header(&mut self, digest: &Digest, round: Round, origin: PublicKey) {
-        if let Some(waiters) = self.admission.headers.remove(digest) {
-            self.promotion_queue.extend(waiters);
+        let authorities = &self.admission.authorities;
+        if origin == authorities[round as usize % authorities.len()]
+            && !self.admission.positions.contains_key(digest)
+        {
+            self.admission.observed_leaders.insert(digest.clone());
         }
-        if let Some(waiters) = self.admission.virtual_leaders.remove(&(round, origin)) {
-            self.promotion_queue.extend(waiters);
-        }
+        self.release_virtual_waiters(digest);
         if !self.admission.parents.contains_key(digest) {
             self.admission.requests.remove(digest);
+        }
+    }
+
+    pub(super) fn finish_virtual_admission(&mut self, digest: &Digest) {
+        self.admission.observed_leaders.remove(digest);
+        self.release_virtual_waiters(digest);
+        self.cancel_virtual_wait(digest);
+    }
+
+    fn cancel_virtual_wait(&mut self, digest: &Digest) {
+        // A forced promotion can admit a child while its virtual target is
+        // still missing. Preserve a fetch needed by any other consumer.
+        if let Some(missing) = self.admission.targets_by_child.remove(digest) {
+            for target in missing {
+                if let Some(children) = self.admission.children_by_target.get_mut(&target) {
+                    children.remove(digest);
+                    if children.is_empty() {
+                        self.admission.children_by_target.remove(&target);
+                        if !self.admission.parents.contains_key(&target)
+                            && !self.forced_history_waiters.contains_key(&target)
+                        {
+                            self.admission.requests.remove(&target);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -100,69 +185,48 @@ impl State {
         self.promote_ready();
     }
 
-    // Digest-only virtual links may arrive before their signed target. If the
-    // number of distinct strong parents with unresolved links could reach f+1,
-    // fetch just those targets. A valid observed leader also resolves the gate.
+    // Called after strong-parent admission has verified author uniqueness.
+    // The same signed target can carry the weight of several strong parents.
     fn virtual_leader_ready(&mut self, block: &Certificate, digest: &Digest) -> bool {
         if block.round() < 3 {
             return true;
         }
-        let round = block.round() - 2;
-        let authorities = &self.admission.authorities;
-        let leader = authorities[round as usize % authorities.len()];
-        if self
-            .observed_by_round
-            .get(&round)
-            .map_or(false, |row| row.contains_key(&leader))
-            || self.admission.accepted_slots.contains_key(&(round, leader))
-        {
-            return true;
+        if let Some(missing) = self.admission.targets_by_child.get(digest) {
+            return missing.is_empty();
         }
-        let mut possible = 0;
-        let mut unresolved = HashSet::new();
+        let mut support: HashMap<&Digest, Stake> = HashMap::new();
         for parent in &block.header.parents {
-            let parent = match self
-                .dag_by_digest
-                .get(parent)
-                .or_else(|| self.observed.get(parent))
-            {
-                Some(parent) => parent,
-                None => continue, // An old ordered strong parent's round is already below this gate.
-            };
-            let mut unknown = false;
-            for target in &parent.header.virtual_edges {
-                if !self.observed.contains_key(target)
-                    && !self.admission.positions.contains_key(target)
-                {
-                    unknown = true;
-                    unresolved.insert(target.clone());
+            if let Some(targets) = self.admission.virtual_leader_targets.get(parent) {
+                let (_, author) = &self.admission.positions[parent];
+                let weight = self.admission.stakes[author];
+                for target in targets {
+                    *support.entry(target).or_default() += weight;
                 }
             }
-            if unknown {
-                possible += self
-                    .admission
-                    .stakes
-                    .get(&parent.origin())
-                    .copied()
-                    .unwrap_or(0);
-            }
         }
-        if possible < self.admission.validity {
+        let missing: HashSet<_> = support
+            .into_iter()
+            .filter(|(target, weight)| {
+                *weight >= self.admission.validity
+                    && !self.admission.observed_leaders.contains(*target)
+                    && !self.admission.positions.contains_key(*target)
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        if missing.is_empty() {
             return true;
         }
-        for target in unresolved {
+        for target in &missing {
             self.admission
-                .headers
+                .children_by_target
                 .entry(target.clone())
                 .or_default()
                 .insert(digest.clone());
-            self.request_dependency(block.round(), &target);
+            self.request_dependency(block.round(), target);
         }
         self.admission
-            .virtual_leaders
-            .entry((round, leader))
-            .or_default()
-            .insert(digest.clone());
+            .targets_by_child
+            .insert(digest.clone(), missing);
         false
     }
 
@@ -185,6 +249,7 @@ impl State {
                 .accepted_slots
                 .contains_key(&(block.round(), block.origin()))
             {
+                self.cancel_virtual_wait(&digest);
                 continue;
             }
             let mut ready = true;

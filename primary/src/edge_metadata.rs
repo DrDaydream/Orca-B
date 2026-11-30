@@ -20,9 +20,17 @@ pub(crate) struct EdgeMetadata {
 #[derive(Default)]
 struct Entries {
     positions: HashMap<Digest, (Round, PublicKey)>,
+    // Keep the verified target identities with the referring header, even if
+    // its target round is collected before its payload becomes available.
+    virtual_leader_targets: HashMap<Digest, Vec<Digest>>,
     requested: HashSet<Digest>,
     recovery: HashMap<Digest, Instant>,
     arrived: Vec<Digest>,
+}
+
+pub(crate) enum EdgeCheck {
+    Missing(Vec<Digest>),
+    Verified { virtual_leader_targets: Vec<Digest> },
 }
 
 impl EdgeMetadata {
@@ -83,6 +91,7 @@ impl EdgeMetadata {
         entries.recovery.retain(|_, deadline| *deadline > now);
         let Entries {
             positions,
+            virtual_leader_targets,
             requested,
             recovery,
             ..
@@ -93,6 +102,7 @@ impl EdgeMetadata {
                 || recovery.contains_key(digest)
                 || pinned.contains(digest)
         });
+        virtual_leader_targets.retain(|digest, _| positions.contains_key(digest));
         requested.retain(|digest| active.contains_key(digest));
     }
 
@@ -104,7 +114,7 @@ impl EdgeMetadata {
         header: &Header,
         committee: &Committee,
         quorum: config::Stake,
-    ) -> DagResult<Vec<Digest>> {
+    ) -> DagResult<EdgeCheck> {
         let bound = committee.size().saturating_sub(1) / 3;
         ensure!(
             header.round > 0
@@ -119,7 +129,13 @@ impl EdgeMetadata {
         let previous = header.round - 1;
         let mut entries = self.entries.lock().unwrap();
         if entries.positions.contains_key(digest) {
-            return Ok(Vec::new());
+            return Ok(EdgeCheck::Verified {
+                virtual_leader_targets: entries
+                    .virtual_leader_targets
+                    .get(digest)
+                    .cloned()
+                    .unwrap_or_default(),
+            });
         }
         let mut authors = HashSet::new();
         let mut weight = 0;
@@ -145,12 +161,20 @@ impl EdgeMetadata {
                 DagError::HeaderRequiresQuorum(header.id.clone())
             );
         }
+        let mut virtual_leader_targets = Vec::new();
+        let virtual_leader =
+            (!header.virtual_edges.is_empty()).then(|| committee.leader_for_round(previous));
         for digest in &header.virtual_edges {
             match entries.positions.get(digest) {
-                Some((round, _)) => ensure!(
-                    *round == previous,
-                    DagError::MalformedHeader(header.id.clone())
-                ),
+                Some((round, author)) => {
+                    ensure!(
+                        *round == previous,
+                        DagError::MalformedHeader(header.id.clone())
+                    );
+                    if Some(*author) == virtual_leader {
+                        virtual_leader_targets.push(digest.clone());
+                    }
+                }
                 None => {
                     ensure!(previous > 0, DagError::MalformedHeader(header.id.clone()));
                     missing.push(digest.clone());
@@ -170,13 +194,21 @@ impl EdgeMetadata {
             entries
                 .positions
                 .insert(digest.clone(), (header.round, header.author));
+            if !virtual_leader_targets.is_empty() {
+                entries
+                    .virtual_leader_targets
+                    .insert(digest.clone(), virtual_leader_targets.clone());
+            }
             if entries.requested.remove(digest) {
                 entries.arrived.push(digest.clone());
                 self.wake.notify_one();
             }
+            return Ok(EdgeCheck::Verified {
+                virtual_leader_targets,
+            });
         }
         missing.sort_unstable();
         missing.dedup();
-        Ok(missing)
+        Ok(EdgeCheck::Missing(missing))
     }
 }

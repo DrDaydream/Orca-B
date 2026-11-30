@@ -64,9 +64,82 @@ pub(crate) type QueuedProposal = (Header, ProposalGuard);
 pub(crate) enum StoredProposalHeader {
     Stored(Header, Option<ProposalGuard>),
     Metadata(Header),
+    #[cfg(feature = "benchmark")]
+    Queued {
+        header: Header,
+        guard: Option<ProposalGuard>,
+        stored: bool,
+        route: &'static str,
+        ready_us: u64,
+        permit_us: u64,
+    },
+}
+
+#[cfg(feature = "benchmark")]
+fn queue_epoch_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("System clock precedes epoch")
+        .as_micros() as u64
 }
 
 impl StoredProposalHeader {
+    fn into_parts(self) -> (Header, Option<ProposalGuard>, bool) {
+        match self {
+            Self::Stored(header, guard) => (header, guard, true),
+            Self::Metadata(header) => (header, None, false),
+            #[cfg(feature = "benchmark")]
+            Self::Queued {
+                header,
+                guard,
+                stored,
+                ..
+            } => (header, guard, stored),
+        }
+    }
+
+    async fn send_to_core(self, tx: &Sender<Self>, _route: &'static str) {
+        #[cfg(feature = "benchmark")]
+        {
+            let (header, guard, stored) = self.into_parts();
+            let ready_us = queue_epoch_us();
+            let permit = tx.reserve().await.expect("Core stopped");
+            let permit_us = queue_epoch_us();
+            permit.send(Self::Queued {
+                header,
+                guard,
+                stored,
+                route: _route,
+                ready_us,
+                permit_us,
+            });
+        }
+        #[cfg(not(feature = "benchmark"))]
+        tx.send(self).await.expect("Core stopped");
+    }
+
+    pub(super) fn enter_core(self) -> (Header, bool, Digest) {
+        #[cfg(feature = "benchmark")]
+        let core_us = queue_epoch_us();
+        #[cfg(feature = "benchmark")]
+        let (route, ready_us, permit_us) = match &self {
+            Self::Queued {
+                route,
+                ready_us,
+                permit_us,
+                ..
+            } => (*route, *ready_us, *permit_us),
+            // Core-internal and synchronous recovery calls did not use this channel.
+            _ => ("direct", 0, 0),
+        };
+        let (header, _guard, stored) = self.into_parts();
+        let block = header.block_digest();
+        #[cfg(feature = "benchmark")]
+        log::info!("Benchmark header queue route {} kind {} round {} block {:?} ready_us {} permit_us {} core_us {}",
+            route, if stored { "stored" } else { "metadata" }, header.round, block, ready_us, permit_us, core_us);
+        (header, stored, block)
+    }
+
     pub(super) async fn store(
         store: &mut Store,
         header: Header,
@@ -80,10 +153,9 @@ impl StoredProposalHeader {
 
     #[cfg(test)]
     pub(crate) fn into_header(self) -> Header {
-        match self {
-            Self::Stored(header, _guard) => header,
-            Self::Metadata(_) => panic!("Expected a stored proposal"),
-        }
+        let (header, _guard, stored) = self.into_parts();
+        assert!(stored, "Expected a stored proposal");
+        header
     }
 }
 
@@ -114,14 +186,16 @@ pub(crate) async fn prepare_proposal(
     let header = proposal.header;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut sync = Synchronizer::new(PublicKey::default(), store.clone(), tx);
-    match prepare_remote_header(header, &committee, &mut sync, store, in_flight, false).await? {
-        stored @ StoredProposalHeader::Stored(..) => Ok(stored),
-        StoredProposalHeader::Metadata(_) => match rx.try_recv().unwrap() {
-            crate::header_waiter::WaiterMessage::SyncBatches(missing, _) => {
-                Err(DagError::MissingBatch(missing.into_keys().next().unwrap()))
-            }
-            _ => unreachable!(),
-        },
+    let arrival =
+        prepare_remote_header(header, &committee, &mut sync, store, in_flight, false).await?;
+    if matches!(arrival, StoredProposalHeader::Stored(..)) {
+        return Ok(arrival);
+    }
+    match rx.try_recv().unwrap() {
+        crate::header_waiter::WaiterMessage::SyncBatches(missing, _) => {
+            Err(DagError::MissingBatch(missing.into_keys().next().unwrap()))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -184,9 +258,7 @@ pub(crate) async fn prepare_local_proposal(
     let (network, addresses) = outbound;
     let dispatch = try_broadcast(network, addresses, bytes);
     let header = StoredProposalHeader::store(store, header, Some(in_flight)).await?;
-    tx.send(header)
-        .await
-        .expect("Failed to deliver local proposal");
+    header.send_to_core(tx, "local").await;
     Ok(dispatch)
 }
 
@@ -259,7 +331,7 @@ pub(crate) fn spawn_repaired_headers(
             let stored = StoredProposalHeader::store(&mut store, header, None)
                 .await
                 .expect("Failed to store repaired header");
-            tx.send(stored).await.expect("Core stopped");
+            stored.send_to_core(&tx, "repaired").await;
         }
     });
 }
@@ -342,9 +414,7 @@ pub(crate) fn spawn_proposal_processors(
                         .await?
                     };
                     let payload_ready = matches!(stored, StoredProposalHeader::Stored(..));
-                    tx.send(stored)
-                        .await
-                        .expect("Failed to deliver stored proposal");
+                    stored.send_to_core(tx, "remote").await;
                     Ok(payload_ready)
                 }
                 .await;

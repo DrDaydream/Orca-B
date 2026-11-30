@@ -54,6 +54,62 @@ impl State {
 }
 
 impl Consensus {
+    pub(super) async fn on_proposer_jump(&mut self, from: Round, to: Round, state: &mut State) {
+        let mut started = 0;
+        let mut existing = 0;
+        let mut direct = 0;
+        let mut terminal = 0;
+        // The proposer can trail admission. Its own range, not the consensus
+        // watermark, identifies the intermediate rounds for this notification.
+        for round in from.saturating_add(1)..to {
+            if state.aba_instances.contains_key(&round) {
+                existing += 1;
+                continue;
+            }
+            if state.direct_without_aba.contains(&round) {
+                direct += 1;
+                continue;
+            }
+            if state.aba_decisions.contains_key(&round)
+                || state.skipped_leaders.contains(&round)
+                || (round <= state.admission.finalized_prefix
+                    && round < state.last_committed_round.saturating_sub(self.gc_depth))
+            {
+                terminal += 1;
+                continue;
+            }
+            // Check existing evidence without injecting an ABA value or opening an instance.
+            self.evaluate_commit_rule_one(round + 1, state, false).await;
+            if !state.direct_commit_ready.contains(&round) {
+                if let Some(support) = round.checked_add(2) {
+                    self.evaluate_commit_rule_two(support, state, false).await;
+                }
+            }
+            if state.direct_commit_ready.contains(&round)
+                || matches!(state.leader_commit_rules.get(&round), Some(1 | 2))
+            {
+                state.direct_without_aba.insert(round);
+                state.buffered_aba.remove(&round);
+                direct += 1;
+            } else if round <= state.admission.finalized_prefix
+                || state.committed_leaders.contains(&round)
+            {
+                terminal += 1;
+            } else {
+                self.ensure_aba_instance(round, state).await;
+                started += 1;
+            }
+        }
+        #[cfg(feature = "benchmark")]
+        info!("Benchmark proposer jump ABA from {} to {} skipped {} direct_only {} new {} existing {} terminal {}",
+            from, to, to.saturating_sub(from).saturating_sub(1), direct, started, existing, terminal);
+        #[cfg(not(feature = "benchmark"))]
+        let _ = (started, existing, direct, terminal);
+        // Deadline input and validated locks follow the ordinary round-advance path.
+        self.on_round_advanced(to, state).await;
+        self.flush_aba_outbox(state).await;
+    }
+
     pub(super) async fn on_round_advanced(&mut self, round: Round, state: &mut State) {
         if round > state.highest_entered_round {
             state.highest_entered_round = round;

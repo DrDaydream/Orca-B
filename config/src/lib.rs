@@ -152,6 +152,15 @@ impl Committee {
         self.authorities.len()
     }
 
+    /// Orca's designated leader for this round, in sorted authority order.
+    pub fn leader_for_round(&self, round: u64) -> PublicKey {
+        *self
+            .authorities
+            .keys()
+            .nth(round as usize % self.size())
+            .expect("Committee is empty")
+    }
+
     /// Return the stake of a specific authority.
     pub fn stake(&self, name: &PublicKey) -> Stake {
         self.authorities.get(&name).map_or_else(|| 0, |x| x.stake)

@@ -15,6 +15,16 @@ struct Harness {
     cleanup: tokio::sync::watch::Receiver<Round>,
 }
 
+fn round_notifications(h: &mut Harness) -> Vec<(Option<Round>, Round)> {
+    std::iter::from_fn(|| h.events.try_recv().ok())
+        .filter_map(|event| match event {
+            ConsensusMessage::RoundAdvanced(round) => Some((None, round)),
+            ConsensusMessage::ProposerJump { from, to } => Some((Some(from), to)),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Harness {
     fn new(label: &str, node: usize) -> Self {
         Self::with_committee(label, node, committee())
@@ -66,6 +76,8 @@ impl Harness {
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
+                finish_jump_parents: BTreeMap::new(),
+                refresh_finish_round: false,
                 parent_round: 0,
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
@@ -249,7 +261,7 @@ async fn runtime_review_stored_self_progresses_while_a_remote_vote_is_waiting() 
         let mut observed = HashSet::new();
         for _ in 0..2 {
             match events.recv().await.unwrap() {
-                ConsensusMessage::Observed(header) => {
+                ConsensusMessage::Observed(header, _) => {
                     observed.insert(header.id);
                 }
                 _ => panic!("Unqualified header emitted a grade"),
@@ -1227,6 +1239,133 @@ async fn late_commit_after_gc_releases_dependencies_without_reviving_old_state()
 }
 
 #[tokio::test]
+async fn fair_core_bounds_network_work_between_fifo_headers() {
+    let mut h = Harness::new("fair_core_budget", 0);
+    let headers = crate::common::headers();
+    let (stored, proposals) = channel(headers.len());
+    h.core.rx_proposals = proposals;
+    for header in headers.iter().take(2) {
+        let record = StoredProposalHeader::store(&mut h.core.store, header.clone(), None)
+            .await
+            .unwrap();
+        stored.send(record).await.ok().unwrap();
+    }
+    let echo = votes(&headers[0], GrbcPhase::Echo).remove(1);
+    h.core.vote_batch = vec![echo; 64].into_iter();
+    let (feedback, commands) = channel(2);
+    h.core.rx_consensus = commands;
+    for _ in 0..2 {
+        feedback
+            .send(ConsensusCommand::Accepted(Vec::new()))
+            .await
+            .unwrap();
+    }
+    for (index, expected) in headers.iter().take(2).enumerate() {
+        let before = h.core.vote_batch.len();
+        h.core.process_primary_burst(None).await.unwrap();
+        let votes_serviced = before - h.core.vote_batch.len();
+        assert!(
+            (1..=8).contains(&votes_serviced),
+            "{} votes before the next FIFO header service point",
+            votes_serviced
+        );
+        assert_eq!(h.core.rx_consensus.len(), 1 - index);
+        assert!(
+            matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header, _) if header == *expected)
+        );
+        assert!(h.events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn fair_core_registers_oldest_before_a_ready_network_burst_at_runtime() {
+    let mut h = Harness::new("fair_core_runtime", 0);
+    let headers = crate::common::headers();
+    let (stored, proposals) = channel(headers.len());
+    h.core.rx_proposals = proposals;
+    for header in &headers {
+        let record = StoredProposalHeader::store(&mut h.core.store, header.clone(), None)
+            .await
+            .unwrap();
+        stored.send(record).await.ok().unwrap();
+    }
+    let (peer, network) = channel(40);
+    h.core.rx_primaries = network;
+    let envelope = crate::messages::ConsensusNetworkMessage::new(
+        bincode::serialize(&vec![vec![7u8]]).unwrap(),
+        h.core.name,
+        &mut h.core.signature_service,
+    )
+    .await;
+    for _ in 0..40 {
+        peer.send(PrimaryMessage::Consensus(envelope.clone()))
+            .await
+            .unwrap();
+    }
+    let mut core = h.core;
+    let mut events = h.events;
+    let run = tokio::spawn(async move { core.run().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut network_since_header = 0;
+        for (index, header) in headers.iter().enumerate() {
+            loop {
+                match events.recv().await.unwrap() {
+                    ConsensusMessage::Observed(actual, _) => {
+                        assert_eq!(actual.id, header.id);
+                        if index > 0 {
+                            assert!((1..=8).contains(&network_since_header));
+                        }
+                        network_since_header = 0;
+                        break;
+                    }
+                    ConsensusMessage::AbaBatch(_, _) => {
+                        network_since_header += 1;
+                        assert!(network_since_header <= 8);
+                    }
+                    _ => panic!("Unexpected event for isolated first-round headers"),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    run.abort();
+    let _ = run.await;
+}
+
+#[tokio::test]
+async fn fair_core_respects_parent_read_backpressure_gc_and_closed_inputs() {
+    let mut h = Harness::new("fair_core_backpressure", 0);
+    let header = proposal().header;
+    let (stored, proposals) = channel(1);
+    h.core.rx_proposals = proposals;
+    let record = StoredProposalHeader::store(&mut h.core.store, header.clone(), None)
+        .await
+        .unwrap();
+    stored.send(record).await.ok().unwrap();
+    drop(stored);
+    h.core
+        .queued_parent_reads
+        .resize(crate::primary::CHANNEL_CAPACITY, Digest([11; 32]));
+    h.core.process_primary_burst(None).await.unwrap();
+    assert_eq!(h.core.rx_proposals.len(), 1);
+    h.core.queued_parent_reads.clear();
+    h.core
+        .consensus_round
+        .store(h.core.gc_depth + header.round + 1, Ordering::Relaxed);
+    h.core.cleanup();
+    h.core.process_primary_burst(None).await.unwrap();
+    assert!(h.core.rx_proposals.is_empty());
+    assert!(h.core.proposal_headers.is_empty());
+    assert!(h.events.try_recv().is_err());
+    // All three receivers have lost their producers. There is no vote
+    // remainder and a closed inbox must not manufacture more work.
+    h.core.process_primary_burst(None).await.unwrap();
+    assert_eq!(h.core.vote_batch.len(), 0);
+    assert!(h.events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn commit_feedback_is_serviced_inside_a_hot_vote_burst() {
     let mut h = Harness::new("commit_burst", 0);
     let p = proposal();
@@ -1243,7 +1382,7 @@ async fn commit_feedback_is_serviced_inside_a_hot_vote_burst() {
     tx.send(ConsensusCommand::Cleanup(p.block())).await.unwrap();
     let batch = GrbcVoteBatch::from_votes(vec![
         votes(&p.header, GrbcPhase::Echo).remove(1);
-        2 * CORE_WORK_BUDGET
+        2 * NETWORK_WORK_PER_TURN
     ])
     .unwrap();
     h.core
@@ -1459,7 +1598,7 @@ async fn large_vote_vector_yields_to_stored_headers_and_preserves_remaining_work
     let (tx_stored, rx_stored) = channel(1);
     h.core.rx_proposals = rx_stored;
     let echo = votes(&p.header, GrbcPhase::Echo).remove(1);
-    let mut vector = vec![echo; 2 * CORE_WORK_BUDGET];
+    let mut vector = vec![echo; 2 * NETWORK_WORK_PER_TURN];
     vector.push(votes(&later.header, GrbcPhase::Echo).remove(1));
     h.core
         .process_primary_burst(Some(PrimaryMessage::GrbcVoteBatch(
@@ -1467,7 +1606,7 @@ async fn large_vote_vector_yields_to_stored_headers_and_preserves_remaining_work
         )))
         .await
         .unwrap();
-    assert_eq!(h.core.vote_batch.len(), CORE_WORK_BUDGET + 2);
+    assert_eq!(h.core.vote_batch.len(), NETWORK_WORK_PER_TURN + 2);
     tx_stored.send(stored).await.ok().unwrap();
     let (tx_net, rx_net) = channel(1);
     h.core.rx_primaries = rx_net;
@@ -1530,7 +1669,7 @@ async fn proposal_completed_during_a_vote_burst_is_serviced_by_the_next_burst() 
         // stored header arrives, so the READY send orders this race exactly.
         while outgoing.recv().await.is_some() {}
     });
-    let vector = vec![votes(&p.header, GrbcPhase::Echo).remove(2); 2 * CORE_WORK_BUDGET];
+    let vector = vec![votes(&p.header, GrbcPhase::Echo).remove(2); 2 * NETWORK_WORK_PER_TURN];
     tokio::time::timeout(
         Duration::from_secs(5),
         h.core
@@ -1542,7 +1681,7 @@ async fn proposal_completed_during_a_vote_burst_is_serviced_by_the_next_burst() 
     .unwrap()
     .unwrap();
     assert!(!h.core.proposal_headers.contains_key(&later.header.id));
-    assert_eq!(h.core.vote_batch.len(), CORE_WORK_BUDGET + 1);
+    assert_eq!(h.core.vote_batch.len(), NETWORK_WORK_PER_TURN + 1);
     // A proposal arriving after this burst's service point is registered at
     // the next boundary, before processing the remaining votes.
     h.core.process_primary_burst(None).await.unwrap();
@@ -1564,7 +1703,7 @@ async fn signed_edge_metadata_allows_observation_and_ready_before_strong_parents
     resign(&mut p);
     h.core.process_proposal(p.clone()).await.unwrap();
     assert!(
-        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header) if header == p.header)
+        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header, _) if header == p.header)
     );
     assert!(h.outgoing().is_empty());
     let echoes = votes(&p.header, GrbcPhase::Echo);
@@ -1596,6 +1735,40 @@ async fn signed_edge_metadata_allows_observation_and_ready_before_strong_parents
 }
 
 #[tokio::test]
+async fn virtual_leader_identity_survives_metadata_only_admission_and_cleanup() {
+    let mut h = Harness::new("virtual_leader_metadata", 0);
+    let genesis_children = crate::common::headers();
+    let leader = *h.core.committee.authorities.keys().nth(1).unwrap();
+    let target = genesis_children
+        .iter()
+        .find(|b| b.author == leader)
+        .unwrap();
+    for block in &genesis_children {
+        h.supply_metadata(block).await;
+    }
+    let mut parent = proposal();
+    parent.header.round = 2;
+    parent.header.parents = genesis_children
+        .iter()
+        .filter(|b| b.author != leader)
+        .map(Header::block_digest)
+        .collect();
+    parent.header.virtual_edges.insert(target.block_digest());
+    resign(&mut parent);
+    h.supply_metadata(&parent.header).await;
+    assert!(h.events.try_recv().is_err());
+    // The parent remains cached after the previous round's metadata expires.
+    h.core
+        .synchronizer
+        .edges
+        .clean(2, &HashSet::new(), &HashMap::new());
+    h.core.process_proposal(parent.clone()).await.unwrap();
+    assert!(matches!(h.events.try_recv().unwrap(),
+        ConsensusMessage::Observed(header, targets)
+            if header == parent.header && targets == vec![target.block_digest()]));
+}
+
+#[tokio::test]
 async fn unfinished_weak_and_virtual_edges_do_not_delay_child_echo() {
     let (mut h, template) = completed_parent_fixture("nongating_edge_types").await;
     let older = crate::common::headers().pop().unwrap();
@@ -1623,7 +1796,7 @@ async fn unfinished_weak_and_virtual_edges_do_not_delay_child_echo() {
     resign(&mut child);
     h.core.process_proposal(child.clone()).await.unwrap();
     assert!(
-        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header) if header == child.header)
+        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header, _) if header == child.header)
     );
     let emitted = h.outgoing();
     assert_eq!(emitted.len(), 1);
@@ -1654,7 +1827,7 @@ async fn consensus_requested_old_header_is_observed_without_reopening_grbc() {
 
     assert!(matches!(
         h.events.try_recv().unwrap(),
-        ConsensusMessage::Recovered(header) if header == proposal.header
+        ConsensusMessage::Recovered(header, _) if header == proposal.header
     ));
     assert!(h.events.try_recv().is_err());
     assert!(!h.core.proposal_headers.contains_key(&proposal.header.id));
@@ -1848,7 +2021,7 @@ async fn delayed_disk_parent_allows_same_and_other_round_headers_to_progress() {
             .unwrap()
             .unwrap()
         {
-            ConsensusMessage::Observed(header) => {
+            ConsensusMessage::Observed(header, _) => {
                 assert!(observed.insert(header.id));
             }
             _ => panic!("Expected independent headers"),
@@ -1864,7 +2037,7 @@ async fn delayed_disk_parent_allows_same_and_other_round_headers_to_progress() {
             .unwrap()
             .unwrap()
         {
-            ConsensusMessage::Observed(header) => {
+            ConsensusMessage::Observed(header, _) => {
                 assert!(observed.insert(header.id));
             }
             _ => panic!("Expected both children of the shared parent"),
@@ -1935,7 +2108,7 @@ async fn old_disk_metadata_recovers_across_rounds_and_gc() {
         }
     }).await.expect("root recovery stalled after disk reads and metadata notifications");
     assert!(
-        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Recovered(header) if header == root)
+        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Recovered(header, _) if header == root)
     );
     assert!(h.events.try_recv().is_err());
     assert!(h.outgoing().is_empty());
@@ -1987,7 +2160,7 @@ async fn missing_signed_parent_metadata_defers_only_that_header_until_repair() {
         "Signed metadata resolves Observed while ECHO waits for local FINISH"
     );
     assert!(
-        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header) if header == child.header)
+        matches!(h.events.try_recv().unwrap(), ConsensusMessage::Observed(header, _) if header == child.header)
     );
 }
 
@@ -2029,6 +2202,133 @@ async fn accepted_parent_quorum_advances_without_commit_feedback() {
     assert_eq!(parents.len(), 3);
     assert!(weak.is_empty());
     assert!(virtual_edges.is_empty());
+    assert_eq!(round_notifications(&mut h), vec![(None, 2)]);
+}
+
+#[tokio::test]
+async fn grade_two_jump_forwards_only_a_same_round_finish_quorum() {
+    let mut h = Harness::new("grade_two_jump", 0);
+    let authors = keys();
+    let round_one: Vec<_> = crate::common::headers()
+        .into_iter()
+        .map(|header| Proposal { header })
+        .collect();
+    for block in &round_one[..3] {
+        finish_locally(&mut h, &block.header).await;
+    }
+    assert!(
+        h._parents.try_recv().is_err(),
+        "Ordinary round advancement still requires formal admission"
+    );
+    assert!(round_notifications(&mut h).is_empty());
+    let mut round_two = Vec::new();
+    for (author, _) in &authors {
+        let mut p = proposal();
+        p.header.author = *author;
+        p.header.round = 2;
+        p.header.parents = round_one[..3].iter().map(|b| b.block().digest()).collect();
+        resign(&mut p);
+        round_two.push(p);
+    }
+    // A single accepted round-2 author is not part of the three distinct
+    // FINISH authors below. Combining formal admission with two FINISHes
+    // would incorrectly produce a jump one author early.
+    h.core
+        .process_consensus_command(ConsensusCommand::Accepted(vec![round_two[0].block()]))
+        .await
+        .unwrap();
+    for block in &round_two[1..3] {
+        finish_locally(&mut h, &block.header).await;
+    }
+    h.core
+        .process_certificate(round_two[1].block())
+        .await
+        .unwrap();
+    assert!(
+        h._parents.try_recv().is_err(),
+        "An accepted-only author or duplicate FINISH cannot complete a FINISH quorum"
+    );
+    finish_locally(&mut h, &round_two[3].header).await;
+    let (strong, weak, virtual_edges, parent_round) = h
+        ._parents
+        .try_recv()
+        .expect("Round 2 FINISH quorum must jump directly to proposal round 3");
+    let expected: std::collections::BTreeSet<_> =
+        round_two[1..].iter().map(|b| b.block().digest()).collect();
+    assert_eq!(parent_round, 2);
+    assert_eq!(strong.len(), expected.len());
+    assert_eq!(
+        strong
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+    assert!(weak
+        .iter()
+        .chain(&virtual_edges)
+        .all(|d| !expected.contains(d)));
+    assert!(!strong.contains(&round_two[0].block().digest()));
+    assert_eq!(round_notifications(&mut h), vec![(Some(1), 3)]);
+
+    // A delayed older formal quorum cannot make the proposer go backwards.
+    h.core
+        .process_consensus_command(ConsensusCommand::Accepted(
+            round_one[..3].iter().map(Proposal::block).collect(),
+        ))
+        .await
+        .unwrap();
+    assert!(h._parents.try_recv().is_err());
+    assert_eq!(h.core.parent_round, 2);
+
+    h.core
+        .process_consensus_command(ConsensusCommand::Accepted(
+            round_two[1..3].iter().map(Proposal::block).collect(),
+        ))
+        .await
+        .unwrap();
+    let (_, _, _, refreshed_round) = h._parents.try_recv().unwrap();
+    assert_eq!(refreshed_round, 2);
+    assert!(
+        round_notifications(&mut h).is_empty(),
+        "A same-round refresh cannot advance ABA twice"
+    );
+
+    // Feed Core's actual jump message into a proposer that has only signed round 1.
+    let (name, secret) = keys().remove(0);
+    let (tx_parents, rx_parents) = channel(1);
+    let (_tx_batches, rx_batches) = channel(1);
+    let (tx_headers, mut rx_headers) = channel(1);
+    crate::proposer::Proposer::spawn(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        1_000,
+        20,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), rx_headers.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .round,
+        1
+    );
+    tx_parents
+        .send((strong, weak, virtual_edges, parent_round))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.round, 3, "No local round-2 proposal is needed");
+    assert_eq!(next.parents, expected);
+    assert_eq!(next.author, name);
+    next.verify(&committee()).unwrap();
 }
 
 #[tokio::test]

@@ -37,6 +37,7 @@ use echo_parents::EchoParents;
 pub mod core_tests;
 
 const CORE_WORK_BUDGET: usize = 32;
+const NETWORK_WORK_PER_TURN: usize = 8;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
 const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
@@ -45,6 +46,12 @@ const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
 struct SavedVotes {
     votes: Vec<GrbcVote>,
     sent: usize,
+}
+
+#[derive(Default)]
+struct FinishedParents {
+    authors: BTreeMap<PublicKey, Digest>,
+    stake: Stake,
 }
 
 struct PendingHeader {
@@ -113,6 +120,11 @@ pub struct Core {
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
     accepted: BTreeMap<Round, BTreeMap<PublicKey, Digest>>,
+    /// Separate from formally accepted blocks; used only to skip proposer rounds.
+    finish_jump_parents: BTreeMap<Round, FinishedParents>,
+    /// Whether the current parent round was published from local FINISH alone.
+    refresh_finish_round: bool,
+    /// Highest parent round published to the proposer.
     parent_round: Round,
     /// Local records delivered after the ECHO quorum or READY relay threshold.
     grade_one_certificates: HashMap<Digest, Certificate>,
@@ -186,6 +198,8 @@ impl Core {
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
+                finish_jump_parents: BTreeMap::new(),
+                refresh_finish_round: false,
                 parent_round: 0,
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
@@ -235,11 +249,7 @@ impl Core {
     }
 
     async fn process_stored_proposal(&mut self, stored: StoredProposalHeader) -> DagResult<()> {
-        let (header, stored) = match stored {
-            StoredProposalHeader::Stored(header, _guard) => (header, true),
-            StoredProposalHeader::Metadata(header) => (header, false),
-        };
-        let block_digest = header.block_digest();
+        let (header, stored, block_digest) = stored.enter_core();
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
             self.synchronizer.edges.finish_recovery(&block_digest);
             return Ok(());
@@ -277,27 +287,35 @@ impl Core {
             return Ok(());
         }
         let edges = self.synchronizer.edges.clone();
-        let missing =
-            edges.check_and_register(&digest, header, &self.committee, self.quorum_threshold)?;
-        if !missing.is_empty() {
-            for dependency in missing {
-                if recovery {
-                    edges.request_recovery(&dependency);
+        let virtual_leader_targets = match edges.check_and_register(
+            &digest,
+            header,
+            &self.committee,
+            self.quorum_threshold,
+        )? {
+            crate::edge_metadata::EdgeCheck::Verified {
+                virtual_leader_targets,
+            } => virtual_leader_targets,
+            crate::edge_metadata::EdgeCheck::Missing(missing) => {
+                for dependency in missing {
+                    if recovery {
+                        edges.request_recovery(&dependency);
+                    }
+                    if edges.request_if_missing(&dependency)
+                        && !self.pending_headers.contains_key(&dependency)
+                        && self.scheduled_parent_reads.insert(dependency.clone())
+                    {
+                        self.queued_parent_reads.push_back(dependency.clone());
+                    }
+                    self.metadata_waiters
+                        .entry(dependency)
+                        .or_default()
+                        .insert(digest.clone());
                 }
-                if edges.request_if_missing(&dependency)
-                    && !self.pending_headers.contains_key(&dependency)
-                    && self.scheduled_parent_reads.insert(dependency.clone())
-                {
-                    self.queued_parent_reads.push_back(dependency.clone());
-                }
-                self.metadata_waiters
-                    .entry(dependency)
-                    .or_default()
-                    .insert(digest.clone());
+                self.pending_headers.insert(digest, candidate);
+                return Ok(());
             }
-            self.pending_headers.insert(digest, candidate);
-            return Ok(());
-        }
+        };
         if !candidate.stored || (header.round < self.gc_round && !recovery) {
             return Ok(());
         }
@@ -309,9 +327,9 @@ impl Core {
                 .insert(header.id.clone(), header.clone());
         }
         let message = if recovery {
-            ConsensusMessage::Recovered(header.clone())
+            ConsensusMessage::Recovered(header.clone(), virtual_leader_targets)
         } else {
-            ConsensusMessage::Observed(header.clone())
+            ConsensusMessage::Observed(header.clone(), virtual_leader_targets)
         };
         self.tx_consensus
             .send(message)
@@ -821,9 +839,7 @@ impl Core {
                 .send(ConsensusMessage::GradeTwo(block.clone()))
                 .await
                 .expect("Failed to send grade-2 certificate to consensus");
-            if block.round() == self.parent_round {
-                self.publish_parent_set(block.round()).await;
-            }
+            self.on_local_finish(&block).await;
         }
         Ok(())
     }
@@ -900,18 +916,55 @@ impl Core {
         false
     }
 
+    async fn on_local_finish(&mut self, block: &Certificate) {
+        let round = block.round();
+        if round < self.gc_round || round < self.parent_round {
+            return;
+        }
+        // Once a FINISH quorum has been used for a jump, keep that round's
+        // parent set usable for refreshes until formal admission catches up.
+        let refresh = round == self.parent_round;
+        let jumped = refresh && self.refresh_finish_round;
+        if jumped || round.saturating_sub(self.parent_round) >= 2 {
+            let row = self.finish_jump_parents.entry(round).or_default();
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                row.authors.entry(block.origin())
+            {
+                slot.insert(block.digest());
+                row.stake += self.committee.stake(&block.origin());
+            }
+            if row.stake >= self.quorum_threshold {
+                self.publish_parent_set(round).await;
+            }
+        } else if refresh {
+            self.publish_parent_set(round).await;
+        }
+    }
+
     async fn publish_parent_set(&mut self, round: Round) {
-        if round < self.parent_round {
+        if round < self.gc_round || round < self.parent_round {
             return;
         }
-        let row = match self.accepted.get(&round) {
-            Some(row) => row,
-            None => return,
+        let accepted = self.accepted.get(&round);
+        let quorum = self.quorum_threshold;
+        let formal = accepted.filter(|row| {
+            row.keys()
+                .map(|name| self.committee.stake(name))
+                .sum::<Stake>()
+                >= quorum
+        });
+        let row = if let Some(row) = formal {
+            row
+        } else {
+            let gap = round - self.parent_round;
+            if gap == 1 || (gap == 0 && !self.refresh_finish_round) {
+                return;
+            }
+            match self.finish_jump_parents.get(&round) {
+                Some(finished) if finished.stake >= quorum => &finished.authors,
+                _ => return,
+            }
         };
-        let stake: Stake = row.keys().map(|name| self.committee.stake(name)).sum();
-        if stake < self.quorum_threshold {
-            return;
-        }
         let parents: Vec<_> = row.values().cloned().collect();
         let bound = self.committee.size().saturating_sub(1) / 3;
         let mut virtual_edges: Vec<_> = self
@@ -934,6 +987,19 @@ impl Core {
             if reachable.insert(digest.clone()) {
                 if let Some(edges) = self.causal_edges.get(&digest) {
                     visit.extend(edges.iter().cloned());
+                } else if formal.is_none() {
+                    // A newly selected FINISH parent can precede its Accepted
+                    // notification. Its verified header still names its causal history.
+                    if let Some(block) = self.grade_one_certificates.get(&digest) {
+                        visit.extend(
+                            block
+                                .header
+                                .parents
+                                .iter()
+                                .chain(&block.header.weak_edges)
+                                .cloned(),
+                        );
+                    }
                 }
             }
         }
@@ -945,10 +1011,27 @@ impl Core {
             .take(bound)
             .cloned()
             .collect();
+        self.refresh_finish_round = formal.is_none();
         if round > self.parent_round {
+            #[cfg(feature = "benchmark")]
+            if formal.is_none() {
+                let accepted_count = accepted.map_or(0, |blocks| {
+                    row.iter()
+                        .filter(|&(author, digest)| blocks.get(author) == Some(digest))
+                        .count()
+                });
+                log::info!("Benchmark GradeTwo proposer jump from_parent {} parent {} strong {} accepted {}", self.parent_round, round, row.len(), accepted_count);
+            }
+            let from = self.parent_round + 1;
+            let to = round + 1;
+            let advance = if round > from {
+                ConsensusMessage::ProposerJump { from, to }
+            } else {
+                ConsensusMessage::RoundAdvanced(to)
+            };
             self.parent_round = round;
             self.tx_consensus
-                .send(ConsensusMessage::RoundAdvanced(round + 1))
+                .send(advance)
                 .await
                 .expect("Failed to notify consensus of round advancement");
         }
@@ -979,29 +1062,34 @@ impl Core {
         }
     }
 
-    /// Budget actual votes, not just envelopes. Keep the remainder of a large
-    /// vector in place and preserve FIFO order across bursts.
-    async fn process_primary_burst(&mut self, mut first: Option<PrimaryMessage>) -> DagResult<()> {
-        if let Ok(command) = self.rx_consensus.try_recv() {
+    // Each outer wake serves these three FIFO inputs once, including wakes
+    // from repair or dependency I/O. Pass through the item already consumed
+    // by select so it cannot be overtaken by the next item on its channel.
+    async fn service_ready_inputs(
+        &mut self,
+        mut first: Option<PrimaryMessage>,
+        stored: Option<StoredProposalHeader>,
+        command: Option<ConsensusCommand>,
+    ) -> DagResult<()> {
+        if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY {
+            if let Some(stored) = stored.or_else(|| self.rx_proposals.try_recv().ok()) {
+                match self.process_stored_proposal(stored).await {
+                    Err(error @ DagError::StoreError(_)) => return Err(error),
+                    Err(error) => warn!("Ignoring stored proposal: {}", error),
+                    Ok(()) => (),
+                }
+            }
+        }
+        if let Some(command) = command.or_else(|| self.rx_consensus.try_recv().ok()) {
             match self.process_consensus_command(command).await {
                 Err(error @ DagError::StoreError(_)) => return Err(error),
                 Err(error) => warn!("Ignoring consensus command: {}", error),
                 Ok(()) => (),
             }
         }
-        let stored = if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY {
-            self.rx_proposals.try_recv().ok()
-        } else {
-            None
-        };
-        if let Some(stored) = stored {
-            match self.process_stored_proposal(stored).await {
-                Err(error @ DagError::StoreError(_)) => return Err(error),
-                Err(error) => warn!("Ignoring stored proposal: {}", error),
-                Ok(()) => (),
-            }
-        }
-        for _ in 0..CORE_WORK_BUDGET {
+        // Count both envelopes and individual votes. Drain a wire batch
+        // before accepting the next frame on the same channel.
+        for _ in 0..NETWORK_WORK_PER_TURN {
             let message = match self.vote_batch.next() {
                 Some(vote) => PrimaryMessage::GrbcVote(vote),
                 None => match first.take().or_else(|| self.rx_primaries.try_recv().ok()) {
@@ -1023,6 +1111,11 @@ impl Core {
         // straight back to select without an extra low-load context switch.
         tokio::task::yield_now().await;
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn process_primary_burst(&mut self, first: Option<PrimaryMessage>) -> DagResult<()> {
+        self.service_ready_inputs(first, None, None).await
     }
 
     fn retry_edge_metadata(&mut self) {
@@ -1081,20 +1174,25 @@ impl Core {
         loop {
             self.start_parent_reads();
             self.start_finish_checks();
+            let mut primary = None;
+            let mut stored = None;
+            let mut feedback = None;
             let result = tokio::select! {
                 permit = tx_votes.reserve(), if self.deferred_vote_blocks > 0 => {
                     self.dispatch_saved_votes(permit.expect("Vote sender stopped"));
                     Ok(())
                 }
-                // We receive here messages from other primaries.
-                Some(message) = self.rx_primaries.recv(), if self.vote_batch.len() == 0 =>
-                    self.process_primary_burst(Some(message)).await,
-                _ = std::future::ready(()), if self.vote_batch.len() != 0 =>
-                    self.process_primary_burst(None).await,
+                Some(message) = self.rx_primaries.recv(), if self.vote_batch.len() == 0 => {
+                    primary = Some(message);
+                    Ok(())
+                }
+                _ = std::future::ready(()), if self.vote_batch.len() != 0 => Ok(()),
 
                 // Validated headers from proposals and completed worker repairs share one queue.
-                Some(header) = self.rx_proposals.recv(), if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY =>
-                    self.process_stored_proposal(header).await,
+                Some(header) = self.rx_proposals.recv(), if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY => {
+                    stored = Some(header);
+                    Ok(())
+                }
                 Some(result) = self.parent_reads.join_next(), if !self.parent_reads.is_empty() => {
                     let (digest, read) = result.expect("Parent read task stopped");
                     self.finish_parent_read(digest, read).await
@@ -1105,7 +1203,10 @@ impl Core {
                 }
                 _ = std::future::ready(()), if !self.echo_parents.ready.is_empty() =>
                     self.resume_parent_echoes().await,
-                Some(command) = self.rx_consensus.recv() => self.process_consensus_command(command).await,
+                Some(command) = self.rx_consensus.recv() => {
+                    feedback = Some(command);
+                    Ok(())
+                }
                 _ = metadata_ready.notified() => self.resume_metadata_waiters().await,
                 _ = repair.tick() => {
                     self.clean_edge_metadata(self.gc_round);
@@ -1115,17 +1216,22 @@ impl Core {
                     Ok(())
                 },
             };
-            match result {
-                Ok(()) => (),
-                Err(DagError::StoreError(e)) => {
-                    error!("{}", e);
-                    panic!("Storage failure: killing node.");
-                }
-                Err(e @ DagError::TooOld(..)) => debug!("{}", e),
-                Err(e) => warn!("{}", e),
-            }
-
+            Self::report_core_result(result);
+            let result = self.service_ready_inputs(primary, stored, feedback).await;
+            Self::report_core_result(result);
             self.cleanup();
+        }
+    }
+
+    fn report_core_result(result: DagResult<()>) {
+        match result {
+            Ok(()) => (),
+            Err(DagError::StoreError(e)) => {
+                error!("{}", e);
+                panic!("Storage failure: killing node.");
+            }
+            Err(e @ DagError::TooOld(..)) => debug!("{}", e),
+            Err(e) => warn!("{}", e),
         }
     }
 
@@ -1221,6 +1327,9 @@ impl Core {
         });
         self.grade_one_certificates
             .retain(|_, c| c.round() >= gc_round);
+        let oldest_jump_round = gc_round.max(self.parent_round);
+        self.finish_jump_parents
+            .retain(|round, _| *round >= oldest_jump_round);
 
         self.cancel_handlers.retain(|round, _| *round >= gc_round);
         self.gc_round = gc_round;

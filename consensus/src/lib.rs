@@ -116,6 +116,8 @@ struct State {
     /// Leaders made commit-ready directly by rules 1 or 2. ABA can help
     /// propagate input 1 but can never override this local fast-path result.
     direct_commit_ready: HashSet<Round>,
+    /// Skipped proposer rounds resolved directly before this node needed ABA.
+    direct_without_aba: HashSet<Round>,
     /// Highest leader round whose r+3 deadline has been processed. This keeps
     /// zero-input handling incremental instead of rescanning round 1 onward.
     zero_input_checked_through: Round,
@@ -210,6 +212,7 @@ impl State {
             aba_outbox: Vec::new(),
             missing_leader_requests: HashMap::new(),
             direct_commit_ready: HashSet::new(),
+            direct_without_aba: HashSet::new(),
             zero_input_checked_through: 0,
             highest_entered_round: 1,
             #[cfg(feature = "benchmark")]
@@ -357,6 +360,7 @@ impl State {
         self.admission
             .accepted_slots
             .insert((round, origin), digest.clone());
+        self.finish_virtual_admission(&digest);
         self.admission.requests.remove(&digest);
         if let Some(waiters) = self.admission.parents.remove(&digest) {
             self.promotion_queue.extend(waiters);
@@ -516,6 +520,7 @@ impl State {
         self.observed.retain(|digest, certificate| {
             pinned.contains(digest) || retained.contains(digest) || certificate.round() >= gc_round
         });
+        self.prune_virtual_admission();
         let observed = &self.observed;
         self.observed_by_round.retain(|round, blocks| {
             blocks.retain(|_, digest| observed.contains_key(digest));
@@ -576,6 +581,9 @@ impl State {
         });
         self.direct_commit_ready
             .retain(|round| *round >= gc_round || active_aba.contains(round));
+        let finalized = self.admission.finalized_prefix;
+        self.direct_without_aba
+            .retain(|round| *round >= gc_round || *round > finalized);
         self.leaders.retain(|round, _| *round >= gc_round);
         self.adversarial_leaders
             .retain(|round, _| *round >= gc_round);
@@ -809,16 +817,28 @@ impl Consensus {
                 }
                 continue;
             }
-            if let ConsensusMessage::Recovered(header) = message {
+            if let ConsensusMessage::ProposerJump { from, to } = message {
+                self.on_proposer_jump(from, to, &mut state).await;
+                continue;
+            }
+            if let ConsensusMessage::Recovered(header, targets) = message {
+                if !targets.is_empty() {
+                    state.record_virtual_leader_targets(header.block_digest(), targets);
+                }
                 self.process_recovered_header(header, &mut state).await;
                 self.flush_aba_outbox(&mut state).await;
                 continue;
             }
             let (observed_round, observed_origin, first_observation, promoted, history_owners) =
                 match message {
-                    ConsensusMessage::RoundAdvanced(_) => unreachable!(),
-                    ConsensusMessage::Recovered(_) => unreachable!(),
-                    ConsensusMessage::Observed(header) => {
+                    ConsensusMessage::RoundAdvanced(_) | ConsensusMessage::ProposerJump { .. } => {
+                        unreachable!()
+                    }
+                    ConsensusMessage::Recovered(..) => unreachable!(),
+                    ConsensusMessage::Observed(header, targets) => {
+                        if !targets.is_empty() {
+                            state.record_virtual_leader_targets(header.block_digest(), targets);
+                        }
                         let round = header.round;
                         let certificate = Certificate {
                             header,
@@ -976,6 +996,7 @@ impl Consensus {
 
     async fn ensure_aba_instance(&mut self, leader_round: Round, state: &mut State) {
         if leader_round == 0
+            || state.direct_without_aba.contains(&leader_round)
             || state.aba_decisions.contains_key(&leader_round)
             || (leader_round <= state.admission.finalized_prefix
                 && leader_round < state.last_committed_round.saturating_sub(self.gc_depth))
@@ -1032,7 +1053,8 @@ impl Consensus {
             return;
         }
         if !state.aba_instances.contains_key(&instance) {
-            if state.aba_decisions.contains_key(&instance)
+            if state.direct_without_aba.contains(&instance)
+                || state.aba_decisions.contains_key(&instance)
                 || (instance <= state.admission.finalized_prefix
                     && instance < state.last_committed_round.saturating_sub(self.gc_depth))
             {
@@ -1390,7 +1412,9 @@ impl Consensus {
     async fn input_zero_at_round_end(&mut self, current_round: Round, state: &mut State) {
         let deadline = current_round.saturating_sub(3);
         for leader_round in state.zero_input_checked_through.saturating_add(1)..=deadline {
-            if !state.aba_inputs.contains(&leader_round) {
+            if !state.aba_inputs.contains(&leader_round)
+                && !state.direct_without_aba.contains(&leader_round)
+            {
                 let witness = self
                     .observed_leader(leader_round, state)
                     .and_then(|leader| {
@@ -1417,12 +1441,7 @@ impl Consensus {
     /// Deterministically designates one authority as leader for every round.
     /// A round has a designated leader even before its proposal arrives.
     fn leader_authority(&self, round: Round) -> PublicKey {
-        *self
-            .committee
-            .authorities
-            .keys()
-            .nth(round as usize % self.committee.size())
-            .expect("Committee is empty")
+        self.committee.leader_for_round(round)
     }
 
     /// Returns `(observed_stake, dag_stake)` for round-`round` blocks that
@@ -1555,6 +1574,11 @@ impl Consensus {
         .find_map(|rule| self.build_lock(&leader, rule.clone(), state));
         match witness {
             Some(lock) => {
+                #[cfg(feature = "benchmark")]
+                info!(
+                    "Benchmark queue witness round {} leader {:?} rule {:?} paths {:?}",
+                    leader_round, lock.leader, lock.rule, lock.paths
+                );
                 state.lock_witnesses.insert(leader_round, lock);
             }
             None => return,

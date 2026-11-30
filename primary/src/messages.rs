@@ -144,7 +144,7 @@ pub struct Header {
 }
 
 impl Header {
-    pub(crate) fn block_digest(&self) -> Digest {
+    pub fn block_digest(&self) -> Digest {
         let mut hasher = Sha512::new();
         hasher.update(&self.id);
         hasher.update(self.round.to_le_bytes());
@@ -436,12 +436,18 @@ pub struct Certificate {
 pub enum ConsensusMessage {
     /// The proposer can enter this round after a strong-parent quorum formed.
     RoundAdvanced(Round),
+    /// Exact local proposer range. Intermediate rounds did not require own proposals.
+    ProposerJump {
+        from: Round,
+        to: Round,
+    },
     /// Complete author-signed data observed before DAG dependency validation or
     /// local GRBC delivery, for the experimental early commit/traversal path.
-    Observed(Header),
+    /// The attached digests are its authenticated virtual edges to the previous round's leader.
+    Observed(Header, Vec<Digest>),
     /// Signed history recovered by exact digest for ancestry or active ABA
     /// evidence. Recovery never creates a local GRBC instance or vote.
-    Recovered(Header),
+    Recovered(Header, Vec<Digest>),
     GradeOne(Certificate),
     GradeTwo(Certificate),
     Aba(PublicKey, Vec<u8>),

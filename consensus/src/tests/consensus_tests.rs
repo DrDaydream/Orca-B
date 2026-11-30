@@ -581,6 +581,95 @@ fn unfinished_aba_instance_survives_dag_gc() {
     assert!(state.aba_inputs.contains(&1));
 }
 
+#[tokio::test]
+async fn proposer_jump_preserves_old_aba_and_classifies_only_skipped_leaders() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (tx_primary, _primary) = channel(100);
+    let (tx_output, _output) = channel(100);
+    let mut consensus = Consensus {
+        name: authors[0],
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    // Local formal-DAG progress can precede the proposer's explicit jump.
+    state.highest_entered_round = 7;
+    state.zero_input_checked_through = 1;
+    consensus.ensure_aba_instance(1, &mut state).await;
+    let old_start = state.aba_started_at[&1];
+    consensus.ensure_aba_instance(4, &mut state).await;
+    let skipped_active_start = state.aba_started_at[&4];
+
+    // Candidate 2 has rule-1 support, candidate 3 has only two-hop rule-2
+    // support through the round-4 middle. Neither has started local ABA.
+    let (one_id, one) =
+        mock_certificate(consensus.ordering_leader_authority(2), 2, BTreeSet::new());
+    state.observe(one.clone());
+    state.promote_to_dag(one);
+    let two = mock_certificate(consensus.ordering_leader_authority(3), 3, BTreeSet::new()).1;
+    let two_id = two.digest();
+    state.observe(two);
+    for author in &authors[1..] {
+        let vote = mock_certificate(*author, 3, [one_id.clone()].iter().cloned().collect()).1;
+        state.observe(vote);
+    }
+    let (middle_id, middle) = mock_certificate(authors[1], 4, [two_id].iter().cloned().collect());
+    state.observe(middle);
+    for author in &authors[1..] {
+        let support = mock_certificate(*author, 5, [middle_id.clone()].iter().cloned().collect()).1;
+        state.observe(support);
+    }
+    let before = AbaMessage {
+        instance: 2,
+        round: 0,
+        kind: AbaMessageKind::BVal(BinaryValue::Zero),
+    };
+    consensus
+        .process_aba_message(authors[1], before.clone(), &mut state)
+        .await;
+    consensus.on_proposer_jump(1, 7, &mut state).await;
+    assert_eq!(state.leader_commit_rules.get(&2), Some(&1));
+    assert_eq!(state.leader_commit_rules.get(&3), Some(&2));
+    for direct in [2, 3] {
+        assert!(!state.aba_instances.contains_key(&direct));
+        assert!(!state.aba_started_at.contains_key(&direct));
+        assert!(!state.aba_inputs.contains(&direct));
+        assert!(!state.buffered_aba.contains_key(&direct));
+    }
+    for missing in [4, 5, 6] {
+        assert!(
+            state.aba_instances.contains_key(&missing),
+            "Start the skipped instance even with no known leader header"
+        );
+    }
+    assert_eq!(state.aba_started_at[&1], old_start);
+    assert_eq!(state.aba_started_at[&4], skipped_active_start);
+    assert!(
+        !state.aba_instances.contains_key(&7),
+        "The destination is outside the skipped interval"
+    );
+    assert!(
+        !state.aba_inputs.contains(&5) && !state.aba_inputs.contains(&6),
+        "Start is distinct from the r+3 input deadline"
+    );
+    let started = state.aba_started_at.clone();
+    consensus.on_proposer_jump(1, 7, &mut state).await;
+    consensus.on_proposer_jump(1, 4, &mut state).await;
+    consensus
+        .process_aba_message(authors[1], before, &mut state)
+        .await;
+    consensus.ensure_aba_instance(2, &mut state).await;
+    consensus.input_zero_at_round_end(8, &mut state).await;
+    assert_eq!(state.aba_started_at, started);
+    assert!(!state.buffered_aba.contains_key(&2));
+    assert!(!state.aba_inputs.contains(&2) && !state.aba_inputs.contains(&3));
+}
+
 #[test]
 fn forced_admission_accepts_observed_leader_and_late_history() {
     let committee = mock_committee();
@@ -618,6 +707,135 @@ fn forced_admission_does_not_follow_virtual_edges() {
     state.force_observed_history_to_dag(leader, 2);
 
     assert!(!state.dag_digests.contains(&virtual_digest));
+}
+
+fn virtual_parent(state: &mut State, author: PublicKey, targets: &[Digest]) -> Digest {
+    let (_, mut block) = mock_certificate(author, 2, BTreeSet::new());
+    block.header.virtual_edges.extend(targets.iter().cloned());
+    block.header.id = block.header.digest();
+    let digest = block.digest();
+    state.observe(block.clone());
+    state.promote_to_dag(block);
+    digest
+}
+
+fn finished_child(state: &mut State, author: PublicKey, parents: &[Digest]) -> Certificate {
+    let (_, block) = mock_certificate(author, 3, parents.iter().cloned().collect());
+    state.observe(block.clone());
+    state.mark_grade_two(block.digest());
+    state.promote_ready();
+    block
+}
+
+#[test]
+fn virtual_admission_ignores_nonleader_targets() {
+    let committee = mock_committee();
+    let mut state = State::new(Certificate::genesis(&committee));
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    // Round 1's designated leader is authors[1]. These two other signed
+    // targets have no leader identity in the handoff from primary.
+    let (target_a, _) = mock_certificate(authors[0], 1, BTreeSet::new());
+    let (target_b, _) = mock_certificate(authors[2], 1, BTreeSet::new());
+    let parents = vec![
+        virtual_parent(&mut state, authors[0], &[target_a]),
+        virtual_parent(&mut state, authors[1], &[target_b]),
+        virtual_parent(&mut state, authors[2], &[]),
+    ];
+    let child = finished_child(&mut state, authors[3], &parents);
+    assert!(state.dag_digests.contains(&child.digest()));
+    assert!(state.admission.requests.is_empty());
+}
+
+#[test]
+fn virtual_admission_shares_an_exact_leader_wait_across_children() {
+    let committee = mock_committee();
+    let mut state = State::new(Certificate::genesis(&committee));
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (target, leader) = mock_certificate(authors[1], 1, BTreeSet::new());
+    let mut parents = Vec::new();
+    for &author in &authors[..2] {
+        let middle = virtual_parent(&mut state, author, std::slice::from_ref(&target));
+        state.record_virtual_leader_targets(middle.clone(), vec![target.clone()]);
+        parents.push(middle);
+    }
+    parents.push(virtual_parent(&mut state, authors[2], &[]));
+    let first = finished_child(&mut state, authors[2], &parents);
+    let second = finished_child(&mut state, authors[3], &parents);
+    let mut same_slot = second.clone();
+    same_slot.header.id = Digest([24; 32]);
+    state.observe(same_slot.clone());
+    state.mark_grade_two(same_slot.digest());
+    assert!(state.promote_ready().is_empty());
+    assert!(!state.dag_digests.contains(&first.digest()));
+    assert!(!state.dag_digests.contains(&second.digest()));
+    assert_eq!(state.admission.requests.len(), 1);
+    assert!(state.admission.requests.contains_key(&target));
+
+    let mut other = leader.clone();
+    other.header.id = Digest([42; 32]);
+    state.observe(other);
+    assert!(
+        state.promotion_queue.is_empty(),
+        "Only the referenced digest can wake these children"
+    );
+    state.force_observed_history_to_dag(first.clone(), 3);
+    assert!(state.dag_digests.contains(&first.digest()));
+    assert!(state.admission.requests.contains_key(&target));
+    state.observe(leader.clone());
+    assert_eq!(state.promotion_queue.len(), 2);
+    state.observe(leader);
+    let admitted = state.promote_ready();
+    assert_eq!(
+        admitted.len(),
+        1,
+        "Only one child can occupy an author/round slot"
+    );
+    assert_eq!(admitted[0].origin(), second.origin());
+    assert!(state.admission.requests.is_empty());
+    assert!(!state.dag_digests.contains(&target));
+}
+
+#[test]
+fn virtual_admission_counts_weight_per_leader_digest_across_gc() {
+    let committee = mock_committee();
+    let mut state = State::new(Certificate::genesis(&committee));
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (target, leader) = mock_certificate(authors[1], 1, BTreeSet::new());
+    let mut other = leader.clone();
+    other.header.id = Digest([42; 32]);
+    let parents = vec![
+        virtual_parent(&mut state, authors[0], std::slice::from_ref(&target)),
+        virtual_parent(&mut state, authors[1], &[other.digest()]),
+        virtual_parent(&mut state, authors[2], &[]),
+    ];
+    state.record_virtual_leader_targets(parents[0].clone(), vec![target.clone()]);
+    state.record_virtual_leader_targets(parents[1].clone(), vec![other.digest()]);
+    let child = finished_child(&mut state, authors[0], &parents);
+    assert!(state.dag_digests.contains(&child.digest()));
+    assert!(state.admission.requests.is_empty());
+
+    // One strong parent can carry the threshold in a weighted committee. The
+    // exact-target metadata must survive pruning the strong parent's body.
+    state
+        .admission
+        .stakes
+        .insert(authors[0], state.admission.validity);
+    state.admission.delivered.insert(parents[0].clone());
+    state.last_committed.insert(authors[0], 100);
+    state.update(&[], 0);
+    state.gc_protocol_state(0);
+    assert!(!state.observed.contains_key(&parents[0]));
+    let late = finished_child(&mut state, authors[1], &parents);
+    assert!(!state.dag_digests.contains(&late.digest()));
+    assert_eq!(state.admission.requests.len(), 1);
+    assert!(state.admission.requests.contains_key(&target));
+    state.observe(leader);
+    assert_eq!(state.promote_ready(), vec![late]);
+    state.gc_protocol_state(0);
+    assert!(!state.observed.contains_key(&target));
+    let after_gc = finished_child(&mut state, authors[2], &parents);
+    assert!(state.dag_digests.contains(&after_gc.digest()));
+    assert!(state.admission.requests.is_empty());
 }
 
 #[tokio::test]
@@ -826,7 +1044,7 @@ async fn pending_aba_witness_is_retried_during_idle_ingress() {
     .unwrap();
     Consensus::spawn(name, committee, 50, rx_consensus, tx_primary, channel(1).0);
     tx_consensus
-        .send(ConsensusMessage::Observed(leader.header))
+        .send(ConsensusMessage::Observed(leader.header, Vec::new()))
         .await
         .unwrap();
     tx_consensus
@@ -1177,7 +1395,7 @@ async fn commit_observed_in_order(blocks: Vec<Certificate>) -> Vec<Certificate> 
     commit_ingress_in_order(
         blocks
             .into_iter()
-            .map(|block| ConsensusMessage::Observed(block.header))
+            .map(|block| ConsensusMessage::Observed(block.header, Vec::new()))
             .collect(),
     )
     .await
@@ -1225,16 +1443,19 @@ async fn late_leader_rechecks_existing_rule_one_support() {
     let mut arrivals: Vec<_> = first_round
         .into_iter()
         .chain(support)
-        .map(|block| ConsensusMessage::Observed(block.header))
+        .map(|block| ConsensusMessage::Observed(block.header, Vec::new()))
         .collect();
     let mut below_threshold = arrivals.clone();
     below_threshold.push(ConsensusMessage::GradeTwo(leader.clone()));
     assert!(commit_ingress_in_order(below_threshold).await.is_empty());
-    arrivals.push(ConsensusMessage::Observed(last_support.header));
+    arrivals.push(ConsensusMessage::Observed(last_support.header, Vec::new()));
 
     // Three observed supporters suffice once the leader enters the DAG.
     assert!(commit_ingress_in_order(arrivals.clone()).await.is_empty());
-    arrivals.push(ConsensusMessage::Observed(leader.header.clone()));
+    arrivals.push(ConsensusMessage::Observed(
+        leader.header.clone(),
+        Vec::new(),
+    ));
     assert!(commit_ingress_in_order(arrivals.clone()).await.is_empty());
     arrivals.push(ConsensusMessage::GradeTwo(leader.clone()));
     assert_eq!(commit_ingress_in_order(arrivals).await, vec![leader]);
