@@ -9,7 +9,7 @@ use crate::synchronizer::Synchronizer;
 use bytes::Bytes;
 use config::Committee;
 use crypto::{Digest, PublicKey};
-use futures::FutureExt;
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use log::{debug, warn};
 use network::{CancelHandler, ReliableSender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -135,6 +135,16 @@ pub(crate) async fn prepare_remote_header(
     recovery_only: bool,
 ) -> DagResult<StoredProposalHeader> {
     header.verify(committee)?;
+    prepare_verified_header(header, synchronizer, store, guard, recovery_only).await
+}
+
+async fn prepare_verified_header(
+    header: Header,
+    synchronizer: &mut Synchronizer,
+    store: &mut Store,
+    guard: Option<ProposalGuard>,
+    recovery_only: bool,
+) -> DagResult<StoredProposalHeader> {
     if !recovery_only && synchronizer.missing_payload(&header).await? {
         return Ok(StoredProposalHeader::Metadata(header));
     }
@@ -254,6 +264,23 @@ pub(crate) fn spawn_repaired_headers(
     });
 }
 
+#[derive(Default)]
+struct DeliveredHeaders {
+    ids: HashSet<Digest>,
+    order: VecDeque<Digest>,
+}
+
+impl DeliveredHeaders {
+    fn record(&mut self, id: Digest, capacity: usize) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+            if self.order.len() > capacity {
+                self.ids.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_proposal_processors(
     name: PublicKey,
@@ -262,76 +289,119 @@ pub(crate) fn spawn_proposal_processors(
     consensus_round: Arc<AtomicU64>,
     gc_depth: Round,
     mut rx_remote: Receiver<QueuedProposal>,
-    mut synchronizer: Synchronizer,
+    synchronizer: Synchronizer,
     mut rx_local: Receiver<Header>,
     tx: Sender<StoredProposalHeader>,
     in_flight: ProposalTracker,
 ) {
     // A remote payload check cannot block local proposals or signed GRBC votes.
-    let remote_committee = committee.clone();
-    let mut remote_store = store.clone();
+    let remote_committee = Arc::new(committee.clone());
+    let remote_store = store.clone();
     let remote_round = consensus_round.clone();
     let remote_tx = tx.clone();
     tokio::spawn(async move {
-        let capacity = remote_committee
-            .size()
-            .saturating_mul(gc_depth as usize)
-            .max(1);
-        let mut delivered = HashSet::new();
-        let mut delivery_order = VecDeque::new();
-        while let Some((header, guard)) = rx_remote.recv().await {
-            let digest = &guard.digest;
-            let recovery = synchronizer.edges.recovery_requested(digest);
-            let old = header.round
-                < remote_round
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(gc_depth);
-            if old && !recovery {
-                if synchronizer.edges.requested(digest) && header.verify(&remote_committee).is_ok()
-                {
-                    remote_tx
-                        .send(StoredProposalHeader::Metadata(header))
-                        .await
-                        .expect("Core stopped");
-                }
-                continue;
-            }
-            if delivered.contains(&header.id) && !recovery && !synchronizer.edges.requested(digest)
-            {
-                continue;
-            }
-            report(
-                async {
-                    let id = header.id.clone();
-                    let stored = prepare_remote_header(
-                        header,
-                        &remote_committee,
-                        &mut synchronizer,
-                        &mut remote_store,
-                        Some(guard),
-                        old && recovery,
-                    )
-                    .await?;
+        let limit = remote_committee.size().max(1);
+        let capacity = limit.saturating_mul(gc_depth as usize).max(1);
+        let mut delivered = DeliveredHeaders::default();
+        let mut checking =
+            FuturesUnordered::<tokio::task::JoinHandle<DagResult<QueuedProposal>>>::new();
+        let mut preparing = FuturesUnordered::new();
+        // An authenticated ID occupies one preparation slot. Retain at most
+        // one authenticated retry if a recovery/edge request overlaps that work.
+        let mut active = HashMap::<Digest, Option<QueuedProposal>>::new();
+        let old = |r: Round| {
+            r < remote_round
+                .load(Ordering::Relaxed)
+                .saturating_sub(gc_depth)
+        };
+        let requested = |digest: &Digest| {
+            synchronizer.edges.recovery_requested(digest) || synchronizer.edges.requested(digest)
+        };
+        let prepare = |(header, guard): QueuedProposal| {
+            let id = header.id.clone();
+            let mut sync = synchronizer.clone();
+            let mut store = remote_store.clone();
+            let tx = &remote_tx;
+            let old = old(header.round);
+            async move {
+                let result = async {
+                    let recovery = sync.edges.recovery_requested(&guard.digest);
+                    let stored = if old && !recovery {
+                        if !sync.edges.requested(&guard.digest) {
+                            return Ok(false);
+                        }
+                        StoredProposalHeader::Metadata(header)
+                    } else {
+                        prepare_verified_header(
+                            header,
+                            &mut sync,
+                            &mut store,
+                            Some(guard),
+                            old && recovery,
+                        )
+                        .await?
+                    };
                     let payload_ready = matches!(stored, StoredProposalHeader::Stored(..));
-                    remote_tx
-                        .send(stored)
+                    tx.send(stored)
                         .await
                         .expect("Failed to deliver stored proposal");
-                    if !payload_ready {
-                        return Ok(());
+                    Ok(payload_ready)
+                }
+                .await;
+                (id, result)
+            }
+        };
+        let mut open = true;
+        loop {
+            tokio::select! {
+                biased;
+                Some((id, result)) = preparing.next(), if !preparing.is_empty() => {
+                    let retry = active.remove(&id).expect("Untracked remote preparation");
+                    match result {
+                        Ok(true) => delivered.record(id.clone(), capacity),
+                        Ok(false) => (),
+                        Err(error) => report(Err(error)),
                     }
-                    // Both the header write and delivery to Core are now queued.
-                    // Cache hits discard the incoming copy without applying it.
-                    if delivered.insert(id.clone()) {
-                        delivery_order.push_back(id);
-                        if delivery_order.len() > capacity {
-                            delivered.remove(&delivery_order.pop_front().unwrap());
+                    if let Some(proposal) = retry {
+                        if requested(&proposal.1.digest) {
+                            active.insert(id, None);
+                            preparing.push(prepare(proposal));
                         }
                     }
-                    Ok(())
                 }
-                .await,
-            );
+                Some(result) = checking.next(), if !checking.is_empty() && preparing.len() < limit => {
+                    match result.expect("Proposal validation task failed") {
+                        Ok((header, guard)) => {
+                            let requested = requested(&guard.digest);
+                            if let Some(retry) = active.get_mut(&header.id) {
+                                if requested {
+                                    *retry = Some((header, guard));
+                                }
+                            } else if !(delivered.ids.contains(&header.id) || old(header.round)) || requested {
+                                active.insert(header.id.clone(), None);
+                                preparing.push(prepare((header, guard)));
+                            }
+                        }
+                        Err(error) => report(Err(error)),
+                    }
+                }
+                proposal = rx_remote.recv(), if open && checking.len() < limit => {
+                    match proposal {
+                        Some((header, guard)) => {
+                            let known = active.contains_key(&header.id) || delivered.ids.contains(&header.id);
+                            if !(known || old(header.round)) || requested(&guard.digest) {
+                                let committee = Arc::clone(&remote_committee);
+                                checking.push(tokio::task::spawn_blocking(move || {
+                                    header.verify(&committee)?;
+                                    Ok((header, guard))
+                                }));
+                            }
+                        }
+                        None => open = false,
+                    }
+                }
+                else => break,
+            }
         }
     });
     tokio::spawn(async move {

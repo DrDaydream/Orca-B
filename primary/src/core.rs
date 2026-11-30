@@ -26,6 +26,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::Store;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::JoinSet;
+
+#[path = "echo_parents.rs"]
+mod echo_parents;
+use echo_parents::EchoParents;
 
 #[cfg(test)]
 #[path = "tests/core_tests.rs"]
@@ -51,7 +56,7 @@ pub struct Core {
     /// The public key of this primary.
     name: PublicKey,
     /// The committee information.
-    committee: Committee,
+    committee: Arc<Committee>,
     vote_verifier: SignatureVerifier,
     /// Fixed committee thresholds, computed once rather than for every vote.
     quorum_threshold: Stake,
@@ -92,9 +97,15 @@ pub struct Core {
     /// Authenticated headers whose payload is available on our workers.
     proposal_headers: HashMap<Digest, Header>,
     validated: HashSet<Digest>,
+    echo_parents: EchoParents,
     pending_headers: HashMap<Digest, PendingHeader>,
     metadata_waiters: HashMap<Digest, HashSet<Digest>>,
-    disk_metadata: VecDeque<Header>,
+    // Only the Core publishes positions. Background reads return immutable,
+    // authenticated headers and can complete in any order.
+    queued_parent_reads: VecDeque<Digest>,
+    // Includes queued and active reads; no repair fan-out while local lookup is pending.
+    scheduled_parent_reads: HashSet<Digest>,
+    parent_reads: JoinSet<(Digest, DagResult<Option<Header>>)>,
     last_ready: HashMap<Round, HashSet<PublicKey>>,
     local_votes: HashMap<Digest, SavedVotes>,
     deferred_vote_blocks: usize,
@@ -142,7 +153,7 @@ impl Core {
                 quorum_threshold: committee.quorum_threshold(),
                 validity_threshold: committee.validity_threshold(),
                 vote_verifier: SignatureVerifier::new(committee.authorities.keys().copied()),
-                committee,
+                committee: Arc::new(committee),
                 store,
                 synchronizer,
                 signature_service,
@@ -163,9 +174,12 @@ impl Core {
                 votes_aggregators: HashMap::new(),
                 proposal_headers: HashMap::new(),
                 validated: HashSet::new(),
+                echo_parents: EchoParents::default(),
                 pending_headers: HashMap::new(),
                 metadata_waiters: HashMap::new(),
-                disk_metadata: VecDeque::new(),
+                queued_parent_reads: VecDeque::new(),
+                scheduled_parent_reads: HashSet::new(),
+                parent_reads: JoinSet::new(),
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
@@ -266,67 +280,23 @@ impl Core {
         let missing =
             edges.check_and_register(&digest, header, &self.committee, self.quorum_threshold)?;
         if !missing.is_empty() {
-            let mut fetch = Vec::new();
-            let mut waiting = false;
             for dependency in missing {
                 if recovery {
                     edges.request_recovery(&dependency);
                 }
                 if edges.request_if_missing(&dependency)
                     && !self.pending_headers.contains_key(&dependency)
+                    && self.scheduled_parent_reads.insert(dependency.clone())
                 {
-                    if let Some(parent) =
-                        crate::proposal_store::load_proposal(&mut self.store, &dependency).await?
-                    {
-                        ensure!(
-                            parent.block_digest() == dependency,
-                            DagError::MalformedHeader(header.id.clone())
-                        );
-                        parent.verify(&self.committee)?;
-                        if edges
-                            .check_and_register(
-                                &dependency,
-                                &parent,
-                                &self.committee,
-                                self.quorum_threshold,
-                            )?
-                            .is_empty()
-                        {
-                            continue;
-                        }
-                        // Each disk parent goes through the same checks as a network
-                        // header. Yield to the Core loop between levels of old history.
-                        self.disk_metadata.push_back(parent);
-                    } else {
-                        fetch.push(dependency.clone());
-                    }
+                    self.queued_parent_reads.push_back(dependency.clone());
                 }
-                waiting = true;
                 self.metadata_waiters
                     .entry(dependency)
                     .or_default()
                     .insert(digest.clone());
             }
-            if !fetch.is_empty() {
-                let peer = (header.author != self.name).then_some(header.author);
-                self.request_proposals(fetch, header.round, peer);
-            }
-            if waiting {
-                self.pending_headers.insert(digest, candidate);
-                return Ok(());
-            }
-            // All cache misses were satisfied by verified disk headers.
-            // Recheck their slots and quorum before publishing this header.
-            let still_missing = edges.check_and_register(
-                &digest,
-                header,
-                &self.committee,
-                self.quorum_threshold,
-            )?;
-            debug_assert!(
-                still_missing.is_empty(),
-                "Only Core can evict checked positions"
-            );
+            self.pending_headers.insert(digest, candidate);
+            return Ok(());
         }
         if !candidate.stored || (header.round < self.gc_round && !recovery) {
             return Ok(());
@@ -334,6 +304,7 @@ impl Core {
         let header = candidate.header;
         edges.finish_recovery(&digest);
         if !recovery {
+            self.echo_parents.observed(digest.clone(), header.round);
             self.proposal_headers
                 .insert(header.id.clone(), header.clone());
         }
@@ -379,6 +350,69 @@ impl Core {
                     Ok(()) => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn start_parent_reads(&mut self) {
+        while self.parent_reads.len() < self.committee.size() {
+            let digest = match self.queued_parent_reads.pop_front() {
+                Some(digest) => digest,
+                None => break,
+            };
+            if !self.synchronizer.edges.requested(&digest)
+                || !self.metadata_waiters.contains_key(&digest)
+                || self.pending_headers.contains_key(&digest)
+            {
+                self.scheduled_parent_reads.remove(&digest);
+                continue;
+            }
+            let mut store = self.store.clone();
+            let committee = Arc::clone(&self.committee);
+            self.parent_reads.spawn(async move {
+                let read = async {
+                    let parent = crate::proposal_store::load_proposal(&mut store, &digest).await?;
+                    if let Some(header) = &parent {
+                        ensure!(
+                            header.block_digest() == digest,
+                            DagError::MalformedHeader(header.id.clone())
+                        );
+                        header.verify(&committee)?;
+                    }
+                    Ok(parent)
+                }
+                .await;
+                (digest, read)
+            });
+        }
+    }
+
+    async fn finish_parent_read(
+        &mut self,
+        digest: Digest,
+        read: DagResult<Option<Header>>,
+    ) -> DagResult<()> {
+        self.scheduled_parent_reads.remove(&digest);
+        let parent = read?;
+        if !self.synchronizer.edges.requested(&digest) {
+            return Ok(());
+        }
+        let child = self
+            .metadata_waiters
+            .get(&digest)
+            .and_then(|ids| ids.iter().find_map(|id| self.pending_headers.get(id)));
+        let (round, peer) = match child {
+            Some(child) => (
+                child.header.round,
+                (child.header.author != self.name).then_some(child.header.author),
+            ),
+            None => return Ok(()),
+        };
+        if let Some(parent) = parent {
+            self.process_stored_proposal(StoredProposalHeader::Metadata(parent))
+                .await?;
+        } else if !self.pending_headers.contains_key(&digest) {
+            self.request_proposals(vec![digest], round, peer);
         }
         Ok(())
     }
@@ -616,16 +650,17 @@ impl Core {
         if self.grbc_finished(&header.id) || !self.proposal_headers.contains_key(&header.id) {
             return Ok(());
         }
-        if self.validated.contains(&header.id) {
-            return self.evaluate_grbc(header).await;
-        }
         self.validated.insert(header.id.clone());
-        if self
+        if !self
             .last_voted
-            .entry(header.round)
-            .or_default()
-            .insert(header.author)
+            .get(&header.round)
+            .map_or(false, |set| set.contains(&header.author))
+            && self.echo_parents.can_echo(header)
         {
+            self.last_voted
+                .entry(header.round)
+                .or_default()
+                .insert(header.author);
             let vote = VerifiedGrbcVote::new(
                 header,
                 self.name,
@@ -645,10 +680,9 @@ impl Core {
         if self.grbc_finished(&vote.id) {
             return Ok(());
         }
-        ensure!(
-            vote.round >= self.gc_round,
-            DagError::TooOld(vote.id.clone(), vote.round)
-        );
+        if vote.round < self.gc_round {
+            return self.historical_ready(vote).await;
+        }
         let vote = VerifiedGrbcVote::verify(vote, &self.committee, &self.vote_verifier)?;
         if !self.proposal_headers.contains_key(&vote.id) {
             let digest = vote.block_digest();
@@ -795,6 +829,19 @@ impl Core {
     }
 
     fn request_proposals(&mut self, digests: Vec<Digest>, round: Round, peer: Option<PublicKey>) {
+        self.send_repair_request(
+            PrimaryMessage::CertificatesRequest(digests, self.name),
+            round,
+            peer,
+        );
+    }
+
+    fn send_repair_request(
+        &mut self,
+        message: PrimaryMessage,
+        round: Round,
+        peer: Option<PublicKey>,
+    ) {
         let addresses = self
             .committee
             .others_primaries(&self.name)
@@ -802,7 +849,6 @@ impl Core {
             .filter(|(name, _)| peer.map_or(true, |peer| peer == *name))
             .map(|(_, authority)| authority.primary_to_primary)
             .collect();
-        let message = PrimaryMessage::CertificatesRequest(digests, self.name);
         let bytes = bincode::serialize(&message).expect("Failed to serialize proposal request");
         // The request is retried by its originating protocol timer.
         let (handlers, _) = try_broadcast(&mut self.network, addresses, Bytes::from(bytes));
@@ -820,6 +866,11 @@ impl Core {
         self.store
             .write(digest.to_vec(), bincode::serialize(block)?)
             .await;
+        self.store
+            .write(EchoParents::marker(&digest), digest.to_vec())
+            .await;
+        self.echo_parents.finish(digest, block.round());
+        self.echo_parents.forget_child(&block.header);
         if block.round() >= self.gc_round {
             self.completed.insert(block.header.id.clone());
         }
@@ -938,7 +989,12 @@ impl Core {
                 Ok(()) => (),
             }
         }
-        if let Ok(stored) = self.rx_proposals.try_recv() {
+        let stored = if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY {
+            self.rx_proposals.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(stored) = stored {
             match self.process_stored_proposal(stored).await {
                 Err(error @ DagError::StoreError(_)) => return Err(error),
                 Err(error) => warn!("Ignoring stored proposal: {}", error),
@@ -976,6 +1032,16 @@ impl Core {
                 // Its signed body is already local and waiting on its own edges.
                 continue;
             }
+            if waiters
+                .iter()
+                .any(|id| self.synchronizer.edges.recovery_requested(id))
+            {
+                self.synchronizer.edges.request_recovery(digest);
+            }
+            if self.scheduled_parent_reads.contains(digest) {
+                // A disk miss schedules the first network request on completion.
+                continue;
+            }
             if let Some(round) = waiters
                 .iter()
                 .filter_map(|id| self.pending_headers.get(id))
@@ -987,17 +1053,6 @@ impl Core {
         }
         for (round, mut digests) in due {
             digests.sort_unstable();
-            for digest in &digests {
-                let active_recovery = self
-                    .metadata_waiters
-                    .get(digest)
-                    .into_iter()
-                    .flat_map(|waiters| waiters.iter())
-                    .any(|id| self.synchronizer.edges.recovery_requested(id));
-                if active_recovery {
-                    self.synchronizer.edges.request_recovery(digest);
-                }
-            }
             for chunk in digests.chunks(128) {
                 self.request_proposals(chunk.to_vec(), round, None);
             }
@@ -1024,6 +1079,8 @@ impl Core {
         let metadata_ready = self.synchronizer.edges.wake.clone();
         let mut repair = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
+            self.start_parent_reads();
+            self.start_finish_checks();
             let result = tokio::select! {
                 permit = tx_votes.reserve(), if self.deferred_vote_blocks > 0 => {
                     self.dispatch_saved_votes(permit.expect("Vote sender stopped"));
@@ -1036,15 +1093,23 @@ impl Core {
                     self.process_primary_burst(None).await,
 
                 // Validated headers from proposals and completed worker repairs share one queue.
-                Some(header) = self.rx_proposals.recv() => self.process_stored_proposal(header).await,
-                _ = std::future::ready(()), if !self.disk_metadata.is_empty() => {
-                    let parent = self.disk_metadata.pop_front().expect("Pending disk header");
-                    self.process_stored_proposal(StoredProposalHeader::Metadata(parent)).await
+                Some(header) = self.rx_proposals.recv(), if self.queued_parent_reads.len() < crate::primary::CHANNEL_CAPACITY =>
+                    self.process_stored_proposal(header).await,
+                Some(result) = self.parent_reads.join_next(), if !self.parent_reads.is_empty() => {
+                    let (digest, read) = result.expect("Parent read task stopped");
+                    self.finish_parent_read(digest, read).await
                 }
+                Some(result) = self.echo_parents.checks.join_next(), if !self.echo_parents.checks.is_empty() => {
+                    let (digest, check) = result.expect("Parent FINISH check stopped");
+                    self.apply_finish_check(digest, check).await
+                }
+                _ = std::future::ready(()), if !self.echo_parents.ready.is_empty() =>
+                    self.resume_parent_echoes().await,
                 Some(command) = self.rx_consensus.recv() => self.process_consensus_command(command).await,
                 _ = metadata_ready.notified() => self.resume_metadata_waiters().await,
                 _ = repair.tick() => {
                     self.clean_edge_metadata(self.gc_round);
+                    self.retry_parent_finishes();
                     self.retry_edge_metadata();
                     self.retry_missing_proposals().await;
                     Ok(())
@@ -1102,6 +1167,16 @@ impl Core {
             !waiters.is_empty()
         });
         edges.clean(oldest, &pinned, &self.metadata_waiters);
+        let waiters = &self.metadata_waiters;
+        let scheduled = &mut self.scheduled_parent_reads;
+        self.queued_parent_reads.retain(|digest| {
+            if waiters.contains_key(digest) {
+                true
+            } else {
+                scheduled.remove(digest);
+                false
+            }
+        });
     }
 
     fn cleanup(&mut self) {
@@ -1116,6 +1191,7 @@ impl Core {
         self.last_voted.retain(|round, _| *round >= gc_round);
         self.last_ready.retain(|round, _| *round >= gc_round);
         self.proposal_headers.retain(|_, h| h.round >= gc_round);
+        self.echo_parents.clean(gc_round, &self.proposal_headers);
         let headers = &self.proposal_headers;
         self.validated.retain(|id| headers.contains_key(id));
         self.completed.retain(|id| headers.contains_key(id));

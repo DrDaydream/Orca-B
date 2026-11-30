@@ -532,13 +532,142 @@ async fn remote_processor_delivers_known_proposals_once_and_rejects_invalid_firs
     {
         delivered.push(stored.into_header().id);
     }
-    assert_eq!(delivered, vec![p.header.id.clone(), next.header.id.clone()]);
+    delivered.sort();
+    let mut expected = vec![p.header.id.clone(), next.header.id.clone()];
+    expected.sort();
+    assert_eq!(delivered, expected);
     for expected in [p, next] {
         let digest = expected.block().digest();
         assert!(!tracker.contains(&digest));
         let recovered = load_proposal(&mut storage, &digest).await.unwrap().unwrap();
         assert_eq!(recovered, expected.header);
     }
+}
+
+#[tokio::test]
+async fn independent_remote_headers_pass_a_blocked_receipt_in_same_and_later_rounds() {
+    use crate::proposal_processor::{spawn_proposal_processors, ProposalTracker};
+    use std::sync::{atomic::AtomicU64, Arc};
+    use tokio::time::{timeout, Duration};
+
+    let keys = keys();
+    let make = |author: usize, round, tag| {
+        let mut h = crate::common::header();
+        h.author = keys[author].0;
+        h.round = round;
+        h.payload.insert(batch_digest(&[tag]), 0);
+        h.id = h.digest();
+        h.signature = Signature::new(&h.id, &keys[author].1);
+        h
+    };
+    let blocked = make(1, 1, 1);
+    let independent = [make(2, 1, 2), make(3, 1, 3), make(1, 2, 4)];
+    assert_eq!(1 + independent.len(), committee().size());
+    let (db_tx, mut db_rx) = channel(16);
+    let db = Store::from_channel(db_tx);
+    let (input, remote) = channel(8);
+    let (local, local_rx) = channel(1);
+    let (out, mut core) = channel(8);
+    let tracker = ProposalTracker::default();
+    spawn_proposal_processors(
+        keys[0].0,
+        committee(),
+        db.clone(),
+        Arc::new(AtomicU64::new(0)),
+        50,
+        remote,
+        Synchronizer::new(keys[0].0, db, channel(1).0),
+        local_rx,
+        out,
+        tracker.clone(),
+    );
+    drop(local);
+    input
+        .send((blocked.clone(), tracker.track(&blocked)))
+        .await
+        .unwrap();
+    let wait = Duration::from_secs(5);
+    let receipt = match timeout(wait, db_rx.recv()).await.unwrap().unwrap() {
+        StoreCommand::Read(key, reply) => {
+            assert_eq!(
+                key,
+                worker_batch_key(blocked.payload.keys().next().unwrap(), 0)
+            );
+            reply
+        }
+        _ => panic!("Expected the first header's worker receipt read"),
+    };
+    // Enqueue enough copies of the blocked header to fill a per-copy worker pool.
+    // All independent receipt reads must reach storage before any reply is released.
+    for _ in 0..committee().size() {
+        input
+            .send((blocked.clone(), tracker.track(&blocked)))
+            .await
+            .unwrap();
+    }
+    for h in &independent {
+        input.send((h.clone(), tracker.track(h))).await.unwrap();
+    }
+    let mut reads = BTreeMap::new();
+    for _ in &independent {
+        match timeout(wait, db_rx.recv())
+            .await
+            .expect("Independent receipt read stalled")
+            .unwrap()
+        {
+            StoreCommand::Read(key, reply) => {
+                assert!(independent
+                    .iter()
+                    .any(|h| key == worker_batch_key(h.payload.keys().next().unwrap(), 0)));
+                assert!(reads.insert(key, reply).is_none());
+            }
+            _ => panic!("Header was stored before its worker receipt arrived"),
+        }
+    }
+    for (_, reply) in reads {
+        reply.send(Ok(Some(Vec::new()))).unwrap();
+    }
+    let mut writes = std::collections::BTreeSet::new();
+    while writes.len() < independent.len() {
+        match timeout(wait, db_rx.recv())
+            .await
+            .expect("Independent receipt or write stalled")
+            .unwrap()
+        {
+            StoreCommand::Write(key, bytes) => {
+                let h: Header = bincode::deserialize(&bytes).unwrap();
+                assert!(independent.contains(&h));
+                assert_eq!(key, proposal_header_key(&h.block_digest()));
+                assert!(writes.insert(h.id));
+            }
+            _ => panic!("Unexpected store command"),
+        }
+    }
+    for _ in &independent {
+        let h = timeout(wait, core.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_header();
+        assert!(writes.remove(&h.id));
+    }
+    assert!(tracker.contains(&blocked.block_digest()));
+    receipt.send(Ok(Some(Vec::new()))).unwrap();
+    assert_header_write(
+        timeout(wait, db_rx.recv()).await.unwrap().unwrap(),
+        &blocked,
+    );
+    assert_eq!(
+        timeout(wait, core.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_header(),
+        blocked
+    );
+    assert!(!tracker.contains(&blocked.block_digest()));
+    drop(input);
+    assert!(timeout(wait, core.recv()).await.unwrap().is_none());
 }
 
 #[tokio::test]
