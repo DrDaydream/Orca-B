@@ -10,7 +10,8 @@ use crate::messages::{
 };
 use crate::payload_receiver::PayloadReceiver;
 use crate::proposal_processor::{
-    spawn_proposal_processors, spawn_repaired_headers, ProposalTracker, QueuedProposal,
+    spawn_proposal_processors, spawn_repaired_headers, CoreHeaderSender, ProposalTracker,
+    QueuedProposal,
 };
 use crate::proposer::Proposer;
 use crate::synchronizer::Synchronizer;
@@ -225,6 +226,46 @@ impl Primary {
         tx_consensus: Sender<ConsensusMessage>,
         rx_consensus: Receiver<ConsensusCommand>,
     ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            tx_consensus,
+            rx_consensus,
+            None,
+        );
+    }
+
+    pub fn spawn_with_leader_ingress(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: Sender<ConsensusMessage>,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Sender<Header>,
+    ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            tx_consensus,
+            rx_consensus,
+            Some(leaders),
+        );
+    }
+
+    fn spawn_inner(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: Sender<ConsensusMessage>,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Option<Sender<Header>>,
+    ) {
         crate::adversary::initialize(keypair.name, &committee)
             .expect("Invalid BENCH_ADVERSARY_CONFIG");
         let (tx_others_digests, rx_others_digests) = channel(CHANNEL_CAPACITY);
@@ -237,6 +278,10 @@ impl Primary {
         // Keep incoming proposal processing separate from signed control votes.
         let (tx_remote_proposals, rx_remote_proposals) = channel(32);
         let (tx_stored_proposals, rx_stored_proposals) = channel(CHANNEL_CAPACITY);
+        let tx_stored_proposals = CoreHeaderSender::new(
+            tx_stored_proposals,
+            leaders.map(|side| (committee.clone(), side)),
+        );
         let (tx_votes, rx_votes) = channel(CHANNEL_CAPACITY);
         let (tx_cert_requests, rx_cert_requests) = channel(CHANNEL_CAPACITY);
         let (tx_consensus_commands, rx_consensus_commands) = channel(CHANNEL_CAPACITY);

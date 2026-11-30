@@ -1,4 +1,5 @@
 use super::*;
+use crate::proposal_processor::CoreHeaderSender;
 use crate::common::{committee, keys, proposal};
 use crate::error::DagError;
 use crate::messages::{batch_digest, local_votes_key, worker_batch_key, GrbcPhase, Proposal};
@@ -63,6 +64,7 @@ async fn local_proposal_broadcasts_with_a_full_store_queue_and_reaches_core_afte
     let (tx_local, rx_local) = channel(1);
     let (_tx_remote, rx_remote) = channel(1);
     let (tx_stored, mut rx_stored) = channel(1);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let tracker = ProposalTracker::default();
     let storage = Store::from_channel(tx_store);
     spawn_proposal_processors(
@@ -188,6 +190,7 @@ async fn runtime_review_two_local_rounds_progress_while_peer_enqueue_is_saturate
     let (tx_store, mut rx_store) = channel(1);
     let mut storage = Store::from_channel(tx_store);
     let (tx_stored, mut rx_stored) = channel(1);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let mut next = p.clone();
     next.header.round += 1;
     next.header.id = next.header.digest();
@@ -262,6 +265,7 @@ async fn local_proposal_rejects_invalid_signature_before_storage_or_publication(
     let (tx_store, mut rx_store) = channel(1);
     let mut storage = Store::from_channel(tx_store);
     let (tx_stored, mut rx_stored) = channel(1);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let mut network = ReliableSender::new();
     assert!(prepare_local_proposal(
         p.header,
@@ -293,6 +297,7 @@ async fn local_proposal_closed_store_queue_prevents_delivery_and_releases_guard(
     drop(rx_store);
     let mut storage = Store::from_channel(tx_store);
     let (tx_stored, mut rx_stored) = channel(1);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let mut network = ReliableSender::new();
     let prepare = prepare_local_proposal(
         p.header,
@@ -495,6 +500,7 @@ async fn remote_processor_delivers_known_proposals_once_and_rejects_invalid_firs
     let (tx_remote, rx_remote) = channel(10);
     let (tx_local, rx_local) = channel(1);
     let (tx_stored, mut rx_stored) = channel(10);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     spawn_proposal_processors(
         keys()[0].0,
         committee(),
@@ -568,6 +574,7 @@ async fn independent_remote_headers_pass_a_blocked_receipt_in_same_and_later_rou
     let (input, remote) = channel(8);
     let (local, local_rx) = channel(1);
     let (out, mut core) = channel(8);
+    let out = CoreHeaderSender::new(out, None);
     let tracker = ProposalTracker::default();
     spawn_proposal_processors(
         keys[0].0,
@@ -685,6 +692,7 @@ async fn remote_duplicate_cache_eviction_and_restart_do_not_prevent_recovery() {
         let (tx_remote, rx_remote) = channel(1);
         let (tx_local, rx_local) = channel(1);
         let (tx_stored, mut rx_stored) = channel(1);
+        let tx_stored = CoreHeaderSender::new(tx_stored, None);
         spawn_proposal_processors(
             keys()[0].0,
             committee(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::proposal_processor::CoreHeaderSender;
 use crate::common::{committee, keys, proposal, votes};
 use crate::messages::{proposal_header_key, worker_batch_key, GrbcVoteBatch};
 use crypto::Signature;
@@ -800,6 +801,7 @@ async fn deduplicated_proposal_echoes_once_after_parent_finishes() {
     let (tx_remote, rx_remote) = channel(2);
     let (tx_local, rx_local) = channel(1);
     let (tx_stored, mut rx_stored) = channel(2);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     spawn_proposal_processors(
         h.core.name,
         committee(),
@@ -2359,6 +2361,7 @@ async fn missing_worker_batches_are_repaired_before_echo_without_blocking_other_
     let (tx_remote, remote) = channel(8);
     let (tx_receipts, receipts) = channel(8);
     let (tx_stored, stored) = channel(8);
+    let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let (tx_loopback, loopback) = channel(8);
     let tracker = core.in_flight.clone();
     PayloadReceiver::spawn(storage.clone(), receipts);

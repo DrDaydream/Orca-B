@@ -24,6 +24,9 @@ pub type DagResult<T> = Result<T, DagError>;
 
 #[derive(Debug, Error)]
 pub enum DagError {
+    #[error("The {0} header ingress closed")]
+    HeaderIngressClosed(&'static str),
+
     #[error("Invalid signature")]
     InvalidSignature(#[from] CryptoError),
 

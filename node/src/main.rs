@@ -104,21 +104,24 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
             let name = keypair.name;
             let (tx_new_certificates, rx_new_certificates) = channel(CHANNEL_CAPACITY);
             let (tx_feedback, rx_feedback) = channel(CHANNEL_CAPACITY);
-            Primary::spawn(
+            let (tx_leaders, rx_leaders) = channel::<primary::Header>(CHANNEL_CAPACITY);
+            Primary::spawn_with_leader_ingress(
                 keypair,
                 committee.clone(),
                 parameters.clone(),
                 store,
                 /* tx_consensus */ tx_new_certificates,
                 /* rx_consensus */ rx_feedback,
+                tx_leaders,
             );
-            Consensus::spawn_batch(
+            Consensus::spawn_batch_with_leader_ingress(
                 name,
                 committee,
                 parameters.gc_depth,
                 /* rx_primary */ rx_new_certificates,
                 /* tx_primary */ tx_feedback,
                 tx_output,
+                rx_leaders,
             );
         }
 

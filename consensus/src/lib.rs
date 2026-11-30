@@ -15,7 +15,9 @@ const LEADER_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 pub mod aba;
 mod admission;
+mod leader_prefix;
 use aba::{Aba, AbaAction, AbaMessage, BinaryValue, DeterministicCoin};
+use leader_prefix::{LeaderPrefix, Source};
 mod validated_aba;
 use primary::{AbaMessageKind, AbaPhase, LockRule, LockWitness};
 use validated_aba::{normalize_one, one_phase, Evidence, Needed};
@@ -93,6 +95,7 @@ struct State {
     leader_commit_rules: HashMap<Round, u8>,
     pending_order: HashMap<Round, Vec<Certificate>>,
     ready_pending: BTreeSet<Round>,
+    leader_prefix: Option<LeaderPrefix>,
     commit_tx: Option<mpsc::UnboundedSender<Vec<Certificate>>>,
     aba_instances: HashMap<Round, Aba<DeterministicCoin>>,
     /// Local start time of every unfinished ABA instance. Benchmark duration
@@ -198,6 +201,7 @@ impl State {
             leader_commit_rules: HashMap::new(),
             pending_order: HashMap::new(),
             ready_pending: BTreeSet::new(),
+            leader_prefix: None,
             commit_tx: None,
             aba_instances: HashMap::new(),
             aba_started_at: HashMap::new(),
@@ -444,6 +448,9 @@ impl State {
                 .contains(&(self.admission.finalized_prefix + 1))
         {
             self.admission.finalized_prefix += 1;
+            if let Some(prefix) = self.leader_prefix.as_mut() {
+                prefix.finish_round(self.admission.finalized_prefix);
+            }
         }
         self.wake_pending(self.admission.finalized_prefix + 1);
     }
@@ -717,6 +724,37 @@ impl Consensus {
         tx_primary: Sender<ConsensusCommand>,
         tx_output: Sender<Vec<Certificate>>,
     ) {
+        let (_closed, receiver) = mpsc::channel(1);
+        Self::spawn_batch_inner(
+            name, committee, gc_depth, rx_primary, tx_primary, tx_output, receiver, false,
+        );
+    }
+
+    /// Also receive the authenticated leader headers mirrored at Core ingress.
+    pub fn spawn_batch_with_leader_ingress(
+        name: PublicKey,
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<ConsensusMessage>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Vec<Certificate>>,
+        leaders: Receiver<Header>,
+    ) {
+        Self::spawn_batch_inner(
+            name, committee, gc_depth, rx_primary, tx_primary, tx_output, leaders, true,
+        );
+    }
+
+    fn spawn_batch_inner(
+        name: PublicKey,
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<ConsensusMessage>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Vec<Certificate>>,
+        leaders: Receiver<Header>,
+        enabled: bool,
+    ) {
         tokio::spawn(async move {
             Self {
                 name,
@@ -727,16 +765,25 @@ impl Consensus {
                 tx_output: OutputSender::Batch(tx_output),
                 genesis: Certificate::genesis(&committee),
             }
-            .run()
+            .run_with_leader_ingress(leaders, enabled)
             .await;
         });
     }
 
     async fn run(&mut self) {
+        let (_closed, receiver) = mpsc::channel(1);
+        self.run_with_leader_ingress(receiver, false).await;
+    }
+
+    async fn run_with_leader_ingress(&mut self, mut leaders: Receiver<Header>, enabled: bool) {
         #[cfg(feature = "benchmark")]
         info!("Benchmark ABA lifecycle version 1");
         // The consensus state (everything else is immutable).
         let mut state = State::new(self.genesis.clone());
+        let mut mirror_open = enabled;
+        if enabled {
+            state.leader_prefix = Some(LeaderPrefix::default());
+        }
         state.admission.validity = self.committee.validity_threshold();
         state.admission.stakes = self
             .committee
@@ -799,6 +846,17 @@ impl Consensus {
                     Some(message) => message,
                     None => break,
                 },
+                header = leaders.recv(), if mirror_open => {
+                    if let Some(header) = header {
+                        self.register_prefix_header(header, Source::Mirror, &mut state);
+                        if !state.ready_pending.is_empty() {
+                            self.drain_ready_leaders(&mut state).await;
+                        }
+                    } else {
+                        mirror_open = false;
+                    }
+                    continue;
+                }
                 _ = async {
                     match next_leader_retry {
                         Some(deadline) => time::sleep_until(deadline).await,
@@ -811,6 +869,9 @@ impl Consensus {
                     continue;
                 }
             };
+            if enabled {
+                self.register_ordinary_prefix(&message, &mut leaders, &mut state);
+            }
             if let ConsensusMessage::RoundAdvanced(round) = message {
                 if round > state.highest_entered_round {
                     self.on_round_advanced(round, &mut state).await;
@@ -1787,7 +1848,23 @@ impl Consensus {
             if !leader_ready {
                 continue;
             }
-            let leader = state.pending_leaders.remove(&ready_round).unwrap();
+            let selected = state.pending_leaders.get(&ready_round).unwrap();
+            let registration = if let Some(prefix) = state.leader_prefix.as_mut() {
+                match prefix.select(selected) {
+                    Some(entry) => Some(entry),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            let mut leader = state.pending_leaders.remove(&ready_round).unwrap();
+            #[cfg(feature = "benchmark")]
+            let source = registration.as_ref().map(|(_, source)| *source);
+            if let Some((header, _source)) = registration {
+                // The ordinary rules chose the exact digest and established
+                // eligibility. Build the committed root from its queued header.
+                leader.header = header;
+            }
             if !state.committed_leaders.insert(ready_round) {
                 continue;
             }
@@ -1822,6 +1899,16 @@ impl Consensus {
                 .expect("System clock is before Unix epoch");
             let _committed_at_ms = committed_at.as_millis();
             let _committed_at_us = committed_at.as_micros();
+            #[cfg(feature = "benchmark")]
+            if let Some(source) = source {
+                info!(
+                    "Benchmark leader prefix commit round {} block {:?} via {} at_us {}",
+                    ready_round,
+                    leader.digest(),
+                    source.as_str(),
+                    _committed_at_us
+                );
+            }
             state.update(&sequence, self.gc_depth);
             for certificate in &sequence {
                 #[cfg(not(feature = "benchmark"))]

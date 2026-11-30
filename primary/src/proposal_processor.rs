@@ -59,6 +59,81 @@ impl Drop for ProposalGuard {
 
 pub(crate) type QueuedProposal = (Header, ProposalGuard);
 
+/// Publishes the same authenticated header to the leader FIFO and ordinary Core ingress.
+#[derive(Clone)]
+pub(crate) struct CoreHeaderSender {
+    core: Sender<StoredProposalHeader>,
+    leaders: Option<(Committee, Sender<Header>)>,
+}
+
+impl CoreHeaderSender {
+    pub(crate) fn new(
+        core: Sender<StoredProposalHeader>,
+        leaders: Option<(Committee, Sender<Header>)>,
+    ) -> Self {
+        Self { core, leaders }
+    }
+
+    async fn send(&self, item: StoredProposalHeader, _route: &'static str) -> DagResult<()> {
+        let (header, guard, stored) = item.into_parts();
+        let side = self.leaders.as_ref().and_then(|(committee, side)| {
+            (header.author == committee.leader_for_round(header.round)).then_some(side)
+        });
+        #[cfg(feature = "benchmark")]
+        let ready_us = queue_epoch_us();
+        // Wait for side capacity first, leaving every Core slot available to other authors.
+        let side_permit = if let Some(side) = side {
+            Some(tokio::select! {
+                biased;
+                _ = self.core.closed() => return Err(DagError::HeaderIngressClosed("Core")),
+                permit = side.reserve() => permit.map_err(|_| DagError::HeaderIngressClosed("leader"))?,
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "benchmark")]
+        let side_permit_us = side_permit.as_ref().map(|_| queue_epoch_us());
+        let core_permit = match side {
+            Some(side) => tokio::select! {
+                biased;
+                _ = side.closed() => return Err(DagError::HeaderIngressClosed("leader")),
+                permit = self.core.reserve() => permit,
+            },
+            None => self.core.reserve().await,
+        }
+        .map_err(|_| DagError::HeaderIngressClosed("Core"))?;
+        #[cfg(feature = "benchmark")]
+        let permit_us = queue_epoch_us();
+        #[cfg(feature = "benchmark")]
+        let log_entry = side_permit_us.map(|t| (header.round, header.block_digest(), t));
+        // Cancellation can drop an outstanding permit. After publication begins there is no await.
+        if let Some(permit) = side_permit {
+            permit.send(header.clone());
+        }
+        #[cfg(feature = "benchmark")]
+        core_permit.send(StoredProposalHeader::Queued {
+            header,
+            guard,
+            stored,
+            route: _route,
+            ready_us,
+            permit_us,
+        });
+        #[cfg(not(feature = "benchmark"))]
+        core_permit.send(if stored {
+            StoredProposalHeader::Stored(header, guard)
+        } else {
+            StoredProposalHeader::Metadata(header)
+        });
+        #[cfg(feature = "benchmark")]
+        if let Some((round, block, t)) = log_entry {
+            log::info!("Benchmark leader ingress route {} kind {} round {} block {:?} ready_us {} side_permit_us {} permit_us {}",
+                _route, if stored { "stored" } else { "metadata" }, round, block, ready_us, t, permit_us);
+        }
+        Ok(())
+    }
+}
+
 /// Metadata-only arrivals can satisfy other proposals' edge checks while their
 /// worker receipts are pending. Only stored proposals can enter GRBC.
 pub(crate) enum StoredProposalHeader {
@@ -96,26 +171,6 @@ impl StoredProposalHeader {
                 ..
             } => (header, guard, stored),
         }
-    }
-
-    async fn send_to_core(self, tx: &Sender<Self>, _route: &'static str) {
-        #[cfg(feature = "benchmark")]
-        {
-            let (header, guard, stored) = self.into_parts();
-            let ready_us = queue_epoch_us();
-            let permit = tx.reserve().await.expect("Core stopped");
-            let permit_us = queue_epoch_us();
-            permit.send(Self::Queued {
-                header,
-                guard,
-                stored,
-                route: _route,
-                ready_us,
-                permit_us,
-            });
-        }
-        #[cfg(not(feature = "benchmark"))]
-        tx.send(self).await.expect("Core stopped");
     }
 
     pub(super) fn enter_core(self) -> (Header, bool, Digest) {
@@ -252,13 +307,13 @@ pub(crate) async fn prepare_local_proposal(
     store: &mut Store,
     outbound: (&mut ReliableSender, Vec<SocketAddr>),
     in_flight: ProposalGuard,
-    tx: &Sender<StoredProposalHeader>,
+    tx: &CoreHeaderSender,
 ) -> DagResult<(Vec<CancelHandler>, Vec<SocketAddr>)> {
     let (header, bytes) = verify_and_serialize_proposal(header, committee).await?;
     let (network, addresses) = outbound;
     let dispatch = try_broadcast(network, addresses, bytes);
     let header = StoredProposalHeader::store(store, header, Some(in_flight)).await?;
-    header.send_to_core(tx, "local").await;
+    tx.send(header, "local").await?;
     Ok(dispatch)
 }
 
@@ -324,14 +379,14 @@ pub(super) fn report(result: DagResult<()>) {
 pub(crate) fn spawn_repaired_headers(
     mut store: Store,
     mut repaired: Receiver<Header>,
-    tx: Sender<StoredProposalHeader>,
+    tx: CoreHeaderSender,
 ) {
     tokio::spawn(async move {
         while let Some(header) = repaired.recv().await {
             let stored = StoredProposalHeader::store(&mut store, header, None)
                 .await
                 .expect("Failed to store repaired header");
-            stored.send_to_core(&tx, "repaired").await;
+            report(tx.send(stored, "repaired").await);
         }
     });
 }
@@ -363,7 +418,7 @@ pub(crate) fn spawn_proposal_processors(
     mut rx_remote: Receiver<QueuedProposal>,
     synchronizer: Synchronizer,
     mut rx_local: Receiver<Header>,
-    tx: Sender<StoredProposalHeader>,
+    tx: CoreHeaderSender,
     in_flight: ProposalTracker,
 ) {
     // A remote payload check cannot block local proposals or signed GRBC votes.
@@ -414,7 +469,7 @@ pub(crate) fn spawn_proposal_processors(
                         .await?
                     };
                     let payload_ready = matches!(stored, StoredProposalHeader::Stored(..));
-                    stored.send_to_core(tx, "remote").await;
+                    tx.send(stored, "remote").await?;
                     Ok(payload_ready)
                 }
                 .await;
@@ -544,4 +599,108 @@ pub(crate) fn spawn_proposal_processors(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod leader_ingress_tests {
+    use super::*;
+    use crate::common::{committee, headers};
+    use futures::FutureExt;
+    use tokio::sync::mpsc::channel;
+
+    fn examples() -> (Committee, Header, Header) {
+        let committee = committee();
+        let (mut leaders, mut others): (Vec<_>, Vec<_>) = headers()
+            .into_iter()
+            .partition(|h| h.author == committee.leader_for_round(h.round));
+        (committee, leaders.pop().unwrap(), others.pop().unwrap())
+    }
+
+    #[tokio::test]
+    async fn leader_ingress_routes_exact_signed_header_and_preserves_metadata_state() {
+        let (committee, leader, other) = examples();
+        let (core, mut regular) = channel(1);
+        let (side, mut leaders) = channel(1);
+        let sender = CoreHeaderSender::new(core, Some((committee, side)));
+        for (route, stored) in [
+            ("local", true),
+            ("remote", true),
+            ("remote", false),
+            ("repaired", true),
+        ] {
+            let arrival = if stored {
+                StoredProposalHeader::Stored(leader.clone(), None)
+            } else {
+                StoredProposalHeader::Metadata(leader.clone())
+            };
+            sender.send(arrival, route).await.unwrap();
+            // Capture both bytes before interpreting the Core item's state.
+            let mirror = leaders.try_recv().expect("leader must already be queued");
+            let (normal, _, ready) = regular.try_recv().unwrap().into_parts();
+            let expected = bincode::serialize(&leader).unwrap();
+            assert_eq!(bincode::serialize(&mirror).unwrap(), expected);
+            assert_eq!(bincode::serialize(&normal).unwrap(), expected);
+            assert_eq!(ready, stored);
+        }
+        sender
+            .send(StoredProposalHeader::Metadata(other.clone()), "remote")
+            .await
+            .unwrap();
+        assert_eq!(regular.try_recv().unwrap().into_parts().0.id, other.id);
+        assert!(leaders.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leader_ingress_backpressure_cancellation_and_close_publish_neither_half() {
+        let (committee, leader, other) = examples();
+        let (core, mut regular) = channel(1);
+        let (side, mut leaders) = channel(1);
+        side.try_send(leader.clone()).unwrap();
+        let sender = CoreHeaderSender::new(core.clone(), Some((committee, side)));
+        let item = || StoredProposalHeader::Stored(leader.clone(), None);
+        // A full side queue must not reserve regular capacity or block another author.
+        {
+            let waiting = sender.send(item(), "local");
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert!(sender
+                .send(StoredProposalHeader::Metadata(other.clone()), "remote")
+                .now_or_never()
+                .expect("regular-only traffic must progress")
+                .is_ok());
+        }
+        assert_eq!(regular.try_recv().unwrap().into_parts().0.id, other.id);
+        leaders.try_recv().unwrap();
+        // A full regular queue must not publish a side entry, even if the operation is cancelled.
+        core.try_send(StoredProposalHeader::Metadata(other))
+            .ok()
+            .unwrap();
+        assert!(sender.send(item(), "repaired").now_or_never().is_none());
+        assert!(leaders.try_recv().is_err());
+        let waiting = sender.send(item(), "repaired");
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        leaders.close();
+        assert!(waiting.await.is_err());
+        regular.try_recv().unwrap();
+        assert!(regular.try_recv().is_err());
+        assert!(leaders.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leader_ingress_regular_close_wakes_blocked_leader_without_mirror() {
+        let (committee, leader, _) = examples();
+        let (core, mut regular) = channel(1);
+        let (side, mut leaders) = channel(1);
+        side.try_send(leader.clone()).unwrap();
+        let sender = CoreHeaderSender::new(core, Some((committee, side)));
+        let waiting = sender.send(StoredProposalHeader::Metadata(leader), "remote");
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        regular.close();
+        assert!(waiting.await.is_err());
+        leaders.try_recv().unwrap();
+        assert!(leaders.try_recv().is_err());
+        assert!(regular.try_recv().is_err());
+    }
 }

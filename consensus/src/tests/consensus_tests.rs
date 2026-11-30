@@ -1357,6 +1357,164 @@ async fn commit_rule_two_condition_three_forces_leader_grade_two() {
 }
 
 #[tokio::test]
+async fn leader_prefix_holds_a_ready_digest_for_its_registered_header() {
+    let committee = mock_committee();
+    let (tx_primary, mut cleanup) = channel(20);
+    let (tx_output, mut output) = channel(20);
+    let mut consensus = Consensus {
+        name: keys()[0].0,
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    let (_, leader) = mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    state.observe(leader.clone());
+    state.promote_to_dag(leader.clone());
+    // Production activates the independent header source. A mock ingress may
+    // deliver its matching registration after the ordinary commit callback.
+    state.leader_prefix = Some(LeaderPrefix::default());
+    consensus
+        .queue_leader_commit(leader.clone(), 1, &mut state)
+        .await;
+    assert!(
+        output.try_recv().is_err(),
+        "ordinary leader storage delivered before independent header selection"
+    );
+    assert!(cleanup.try_recv().is_err());
+    let mut conflict = leader.header.clone();
+    conflict.id = Digest([31; 32]);
+    consensus.register_prefix_header(conflict, Source::Mirror, &mut state);
+    consensus.drain_ready_leaders(&mut state).await;
+    assert!(output.try_recv().is_err());
+    consensus.register_prefix_header(leader.header.clone(), Source::Mirror, &mut state);
+    consensus.drain_ready_leaders(&mut state).await;
+    assert_eq!(output.try_recv().unwrap(), leader);
+    assert!(
+        matches!(cleanup.try_recv().unwrap(), ConsensusCommand::Cleanup(block) if block == leader)
+    );
+}
+
+#[tokio::test]
+async fn leader_prefix_mirror_cannot_observe_or_skip_and_releases_matching_prefix_once() {
+    let committee = mock_committee();
+    let authors = committee.authorities.keys().copied().collect::<Vec<_>>();
+    let (ingress, rx_primary) = channel(20);
+    let (mirror, rx_mirror) = channel(20);
+    let (tx_primary, mut commands) = channel(100);
+    let (tx_output, mut output) = channel(20);
+    let genesis = Certificate::genesis(&committee)
+        .iter()
+        .map(Certificate::digest)
+        .collect();
+    let (mut first_round, parents) = make_certificates(1, 1, &genesis, &authors);
+    let leader = first_round.pop_front().unwrap();
+    let (supporters, _) = make_certificates(2, 2, &parents, &authors[..3]);
+    Consensus::spawn_batch_with_leader_ingress(
+        authors[0], committee, 50, rx_primary, tx_primary, tx_output, rx_mirror,
+    );
+    let mut conflict = leader.header.clone();
+    conflict.id = Digest([9; 32]);
+    mirror.send(conflict).await.unwrap();
+    mirror.send(leader.header.clone()).await.unwrap();
+    mirror.send(leader.header.clone()).await.unwrap();
+    for block in supporters {
+        ingress
+            .send(ConsensusMessage::Observed(block.header, Vec::new()))
+            .await
+            .unwrap();
+    }
+    // A completed r+3 input provides a processing fence for the prior evidence.
+    ingress
+        .send(ConsensusMessage::RoundAdvanced(4))
+        .await
+        .unwrap();
+    loop {
+        if let ConsensusCommand::AbaBroadcast(_) = commands.recv().await.unwrap() {
+            break;
+        }
+    }
+    assert!(output.try_recv().is_err());
+    ingress
+        .send(ConsensusMessage::GradeTwo(leader.clone()))
+        .await
+        .unwrap();
+    drop(ingress);
+    let committed = output.recv().await.unwrap();
+    assert_eq!(committed, vec![leader.clone()]);
+    assert!(output.recv().await.is_none());
+    let mut cleanup = Vec::new();
+    while let Some(command) = commands.recv().await {
+        if let ConsensusCommand::CleanupBatch(batch) = command {
+            cleanup.extend(batch);
+        }
+    }
+    assert_eq!(cleanup, vec![leader]);
+}
+
+#[tokio::test]
+async fn leader_prefix_holes_skip_recovery_and_closed_side_keep_the_selected_digest() {
+    let committee = mock_committee();
+    let (tx_primary, _commands) = channel(30);
+    let (tx_output, mut output) = channel(30);
+    let mut consensus = Consensus {
+        name: keys()[0].0,
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 0,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    state.leader_prefix = Some(LeaderPrefix::default());
+    let (side, mut receiver) = channel(4);
+    let authority = consensus.ordering_leader_authority(2);
+    let (_, parent) = mock_certificate(keys()[1].0, 1, BTreeSet::new());
+    let (_, leader) = mock_certificate(authority, 2, [parent.digest()].iter().cloned().collect());
+    let mut conflicting = leader.header.clone();
+    conflicting.id = Digest([22; 32]);
+    side.send(conflicting).await.unwrap();
+    // The recovered root bypassed ordinary producer mirroring. The unrelated
+    // same-slot mirror must not consume its registration or block its output.
+    let msg = ConsensusMessage::Recovered(leader.header.clone(), Vec::new());
+    consensus.register_ordinary_prefix(&msg, &mut receiver, &mut state);
+    state.observe(leader.clone());
+    consensus
+        .queue_leader_commit(leader.clone(), 3, &mut state)
+        .await;
+    assert!(output.try_recv().is_err());
+    consensus
+        .apply_aba_decision(1, BinaryValue::Zero, &mut state)
+        .await;
+    assert_eq!(state.admission.finalized_prefix, 1);
+    assert!(output.try_recv().is_err());
+    consensus
+        .process_recovered_header(parent.header.clone(), &mut state)
+        .await;
+    assert_eq!(output.try_recv().unwrap(), parent);
+    assert_eq!(output.try_recv().unwrap(), leader);
+    consensus.register_prefix_header(leader.header.clone(), Source::Mirror, &mut state);
+    let (_, next) = mock_certificate(authority, 3, BTreeSet::new());
+    drop(side);
+    consensus.register_ordinary_prefix(
+        &ConsensusMessage::GradeTwo(next.clone()),
+        &mut receiver,
+        &mut state,
+    );
+    state.observe(next.clone());
+    consensus
+        .queue_leader_commit(next.clone(), 1, &mut state)
+        .await;
+    assert_eq!(output.try_recv().unwrap(), next);
+    assert_eq!(state.admission.finalized_prefix, 3);
+    assert!(output.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn leader_commits_wait_for_the_previous_leader() {
     let committee = mock_committee();
     let (tx_primary, _rx_primary) = channel(100);
