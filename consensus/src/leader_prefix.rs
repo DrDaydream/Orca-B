@@ -29,8 +29,54 @@ pub(super) fn epoch_us() -> u128 {
 }
 
 #[derive(Default)]
+pub(super) struct RuleSupport {
+    pub(super) observed_strong_support: HashMap<(Round, Digest), WeightedAuthors>,
+    pub(super) dag_strong_support: HashMap<(Round, Digest), WeightedAuthors>,
+    pub(super) dag_union_support: HashMap<(Round, Digest), WeightedAuthors>,
+    pub(super) observed_direct_support: HashMap<(Round, Digest), WeightedAuthors>,
+    pub(super) dag_direct_support: HashMap<(Round, Digest), WeightedAuthors>,
+}
+
+impl RuleSupport {
+    pub(super) fn one(&self, q: Round, digest: &Digest) -> (Stake, Stake) {
+        let key = (q, digest.clone());
+        (
+            self.observed_direct_support
+                .get(&key)
+                .map_or(0, |s| s.weight),
+            self.dag_direct_support.get(&key).map_or(0, |s| s.weight),
+        )
+    }
+
+    pub(super) fn two(&self, q: Round, digest: &Digest) -> (Stake, Stake, Stake) {
+        let key = (q, digest.clone());
+        (
+            self.observed_strong_support
+                .get(&key)
+                .map_or(0, |s| s.weight),
+            self.dag_strong_support.get(&key).map_or(0, |s| s.weight),
+            self.dag_union_support.get(&key).map_or(0, |s| s.weight),
+        )
+    }
+}
+
+#[derive(Copy, Clone, Default, Eq, PartialEq)]
+pub(super) struct RuleEvidence {
+    pub(super) one: (Stake, Stake),
+    pub(super) two: (Stake, Stake, Stake),
+}
+
+struct Candidate {
+    header: Header,
+    source: Source,
+    evidence: RuleEvidence,
+}
+
+#[derive(Default)]
 pub(super) struct LeaderPrefix {
-    headers: BTreeMap<Round, HashMap<Digest, (Header, Source)>>,
+    headers: BTreeMap<Round, HashMap<Digest, Candidate>>,
+    decisions: BTreeMap<Round, BinaryValue>,
+    dirty_support_rounds: BTreeSet<Round>,
     #[cfg(feature = "benchmark")]
     ready: Option<(Round, Digest)>,
     #[cfg(feature = "benchmark")]
@@ -38,18 +84,18 @@ pub(super) struct LeaderPrefix {
 }
 
 impl LeaderPrefix {
-    fn contains(&self, round: Round, digest: &Digest) -> bool {
+    pub(super) fn contains(&self, round: Round, digest: &Digest) -> bool {
         self.headers
             .get(&round)
             .map_or(false, |row| row.contains_key(digest))
     }
 
-    fn register(&mut self, header: Header, source: Source) {
+    fn register(&mut self, header: Header, source: Source, support: &RuleSupport) {
         let round = header.round;
         let digest = header.block_digest();
         let row = self.headers.entry(round).or_default();
-        if let Some((_, previous)) = row.get(&digest) {
-            if *previous == Source::Mirror || source != Source::Mirror {
+        if let Some(previous) = row.get(&digest) {
+            if previous.source == Source::Mirror || source != Source::Mirror {
                 #[cfg(feature = "benchmark")]
                 if source == Source::Mirror {
                     self.duplicates += 1;
@@ -70,7 +116,19 @@ impl LeaderPrefix {
                 round, digest
             );
         }
-        row.insert(digest, (header, source));
+        let evidence = row
+            .get(&digest)
+            .map_or_else(RuleEvidence::default, |old| old.evidence);
+        row.insert(
+            digest,
+            Candidate {
+                header,
+                source,
+                evidence,
+            },
+        );
+        self.update_support(round + 1, support);
+        self.update_support(round + 2, support);
     }
 
     pub(super) fn select(&mut self, selected: &Certificate) -> Option<(Header, Source)> {
@@ -87,11 +145,75 @@ impl LeaderPrefix {
             );
         }
         let row = self.headers.get_mut(&round)?;
-        row.remove(&digest)
+        row.remove(&digest).map(|c| (c.header, c.source))
+    }
+
+    pub(super) fn record_aba(&mut self, round: Round, value: BinaryValue, finalized: Round) {
+        if round > finalized {
+            self.decisions.insert(round, value);
+        }
+        #[cfg(feature = "benchmark")]
+        info!(
+            "Benchmark leader rule3 decision round {} value {:?} registered {}",
+            round,
+            value,
+            self.headers.contains_key(&round)
+        );
+    }
+
+    pub(super) fn decision(&self, round: Round) -> Option<BinaryValue> {
+        self.decisions.get(&round).copied()
+    }
+
+    pub(super) fn evidence(&self, round: Round, digest: &Digest) -> Option<RuleEvidence> {
+        self.headers.get(&round)?.get(digest).map(|c| c.evidence)
+    }
+
+    pub(super) fn retry_leader(&mut self, round: Round) {
+        self.dirty_support_rounds
+            .extend([round + 1, round + 2].iter().copied());
+    }
+
+    pub(super) fn take_dirty(&mut self) -> BTreeSet<Round> {
+        std::mem::take(&mut self.dirty_support_rounds)
+    }
+
+    pub(super) fn update_support(&mut self, q: Round, support: &RuleSupport) {
+        for distance in 1..=2 {
+            let round = match q.checked_sub(distance) {
+                Some(r) if r > 0 => r,
+                _ => continue,
+            };
+            let row = match self.headers.get_mut(&round) {
+                Some(row) => row,
+                None => continue,
+            };
+            for (digest, candidate) in row {
+                let previous = candidate.evidence;
+                if distance == 1 {
+                    candidate.evidence.one = support.one(q, digest);
+                } else {
+                    candidate.evidence.two = support.two(q, digest);
+                }
+                if previous != candidate.evidence {
+                    self.dirty_support_rounds.insert(q);
+                    #[cfg(feature = "benchmark")]
+                    {
+                        let RuleEvidence {
+                            one: (a, b),
+                            two: (c, d, e),
+                        } = candidate.evidence;
+                        info!("Benchmark leader rule evidence round {} block {:?} one_observed {} one_dag {} two_observed {} two_dag {} two_union {}",
+                            round, digest, a, b, c, d, e);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn finish_round(&mut self, round: Round) {
         self.headers.remove(&round);
+        self.decisions.remove(&round);
         #[cfg(feature = "benchmark")]
         {
             self.ready = None;
@@ -108,7 +230,7 @@ impl Consensus {
             return;
         }
         if let Some(prefix) = state.leader_prefix.as_mut() {
-            prefix.register(header, source);
+            prefix.register(header, source, &state.support);
             state.wake_pending(round);
         }
     }

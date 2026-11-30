@@ -105,7 +105,9 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
             let (tx_new_certificates, rx_new_certificates) = channel(CHANNEL_CAPACITY);
             let (tx_feedback, rx_feedback) = channel(CHANNEL_CAPACITY);
             let (tx_leaders, rx_leaders) = channel::<primary::Header>(CHANNEL_CAPACITY);
-            Primary::spawn_with_leader_ingress(
+            let (tx_grade_one, rx_grade_one) = channel(CHANNEL_CAPACITY);
+            let (tx_grade_two, rx_grade_two) = channel(CHANNEL_CAPACITY);
+            Primary::spawn_with_grade_ingress(
                 keypair,
                 committee.clone(),
                 parameters.clone(),
@@ -113,8 +115,10 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
                 /* tx_consensus */ tx_new_certificates,
                 /* rx_consensus */ rx_feedback,
                 tx_leaders,
+                tx_grade_one,
+                tx_grade_two,
             );
-            Consensus::spawn_batch_with_leader_ingress(
+            Consensus::spawn_batch_with_grade_ingress(
                 name,
                 committee,
                 parameters.gc_depth,
@@ -122,6 +126,8 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
                 /* tx_primary */ tx_feedback,
                 tx_output,
                 rx_leaders,
+                rx_grade_one,
+                rx_grade_two,
             );
         }
 

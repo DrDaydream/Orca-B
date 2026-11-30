@@ -15,9 +15,10 @@ const LEADER_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 pub mod aba;
 mod admission;
+mod grade_pipeline;
 mod leader_prefix;
 use aba::{Aba, AbaAction, AbaMessage, BinaryValue, DeterministicCoin};
-use leader_prefix::{LeaderPrefix, Source};
+use leader_prefix::{LeaderPrefix, RuleSupport, Source};
 mod validated_aba;
 use primary::{AbaMessageKind, AbaPhase, LockRule, LockWitness};
 use validated_aba::{normalize_one, one_phase, Evidence, Needed};
@@ -34,6 +35,23 @@ type Dag = HashMap<Round, HashMap<PublicKey, (Digest, Certificate)>>;
 /// A block is inserted exactly once when the primary first sends its certificate
 /// to consensus. A later grade-2 upgrade does not create another VDag node.
 type VDag = HashMap<Round, HashMap<PublicKey, (Digest, Certificate)>>;
+
+#[derive(Default)]
+struct WeightedAuthors {
+    authors: HashSet<PublicKey>,
+    weight: Stake,
+}
+impl WeightedAuthors {
+    fn add(&mut self, author: PublicKey, stake: Stake) {
+        if self.authors.insert(author) {
+            self.weight += stake;
+        }
+    }
+    #[cfg(test)]
+    fn contains(&self, author: &PublicKey) -> bool {
+        self.authors.contains(author)
+    }
+}
 
 #[derive(Default)]
 struct AbaSupport {
@@ -67,10 +85,7 @@ struct State {
     /// Rule 2 and r+2 ABA input only query exactly two strong edges.
     two_hop_ancestors: HashMap<Digest, HashSet<Digest>>,
     strong_children: HashMap<Digest, HashSet<Digest>>,
-    observed_strong_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
-    dag_strong_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
-    observed_direct_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
-    dag_direct_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
+    support: RuleSupport,
     admission: admission::Admission,
     /// Missing signed headers in a certified leader's causal history.
     forced_history_waiters: HashMap<Digest, HashSet<Round>>,
@@ -183,10 +198,7 @@ impl State {
             observed_by_round,
             two_hop_ancestors: HashMap::new(),
             strong_children: HashMap::new(),
-            observed_strong_support: HashMap::new(),
-            dag_strong_support: HashMap::new(),
-            observed_direct_support: HashMap::new(),
-            dag_direct_support: HashMap::new(),
+            support: RuleSupport::default(),
             admission,
             forced_history_waiters: HashMap::new(),
             promotion_queue: VecDeque::new(),
@@ -281,11 +293,18 @@ impl State {
     fn index_strong_paths(&mut self, certificate: &Certificate) {
         let digest = certificate.digest();
         let mut additions = HashSet::new();
+        let stake = self
+            .admission
+            .stakes
+            .get(&certificate.origin())
+            .copied()
+            .unwrap_or_default();
         for parent in &certificate.header.parents {
-            self.observed_direct_support
+            self.support
+                .observed_direct_support
                 .entry((certificate.round(), parent.clone()))
                 .or_default()
-                .insert(certificate.origin());
+                .add(certificate.origin(), stake);
             self.strong_children
                 .entry(parent.clone())
                 .or_default()
@@ -301,9 +320,38 @@ impl State {
             let parents: HashSet<_> = certificate.header.parents.iter().cloned().collect();
             for child in children {
                 self.index_two_hop_ancestors(child.clone(), parents.clone());
+                if self.dag_digests.contains(&child) {
+                    if let Some(block) = self.observed.get(&child) {
+                        let origin = block.origin();
+                        let stake = self
+                            .admission
+                            .stakes
+                            .get(&origin)
+                            .copied()
+                            .unwrap_or_default();
+                        for target in &certificate.header.virtual_edges {
+                            self.support
+                                .dag_union_support
+                                .entry((block.round(), target.clone()))
+                                .or_default()
+                                .add(origin, stake);
+                        }
+                    }
+                }
                 if self.grade_two.contains(&child) {
                     self.mark_aba_support_dirty(child, certificate.round() + 1);
                 }
+            }
+        }
+        if let Some(prefix) = self.leader_prefix.as_mut() {
+            let round = certificate.round();
+            prefix.update_support(round, &self.support);
+            if self.strong_children.contains_key(&digest) {
+                prefix.update_support(round + 1, &self.support);
+            }
+            // Support can arrive before the leader itself is locally Observed.
+            if prefix.contains(round, &digest) {
+                prefix.retry_leader(round);
             }
         }
     }
@@ -311,19 +359,33 @@ impl State {
     fn index_two_hop_ancestors(&mut self, digest: Digest, additions: HashSet<Digest>) {
         let ancestors = self.two_hop_ancestors.entry(digest.clone()).or_default();
         if let Some(block) = self.observed.get(&digest) {
+            let origin = block.origin();
+            let stake = self
+                .admission
+                .stakes
+                .get(&origin)
+                .copied()
+                .unwrap_or_default();
             for ancestor in additions {
                 if !ancestors.insert(ancestor.clone()) {
                     continue;
                 }
-                self.observed_strong_support
+                self.support
+                    .observed_strong_support
                     .entry((block.round(), ancestor.clone()))
                     .or_default()
-                    .insert(block.origin());
+                    .add(origin, stake);
                 if self.dag_digests.contains(&digest) {
-                    self.dag_strong_support
+                    self.support
+                        .dag_union_support
+                        .entry((block.round(), ancestor.clone()))
+                        .or_default()
+                        .add(origin, stake);
+                    self.support
+                        .dag_strong_support
                         .entry((block.round(), ancestor))
                         .or_default()
-                        .insert(block.origin());
+                        .add(origin, stake);
                 }
             }
         }
@@ -398,12 +460,24 @@ impl State {
         if !self.dag_digests.insert(digest.clone()) {
             return;
         }
+        let stake = self
+            .admission
+            .stakes
+            .get(&origin)
+            .copied()
+            .unwrap_or_default();
         if let Some(ancestors) = self.two_hop_ancestors.get(&digest) {
             for ancestor in ancestors {
-                self.dag_strong_support
+                self.support
+                    .dag_union_support
                     .entry((round, ancestor.clone()))
                     .or_default()
-                    .insert(origin);
+                    .add(origin, stake);
+                self.support
+                    .dag_strong_support
+                    .entry((round, ancestor.clone()))
+                    .or_default()
+                    .add(origin, stake);
             }
         }
         for parent in &self
@@ -413,10 +487,28 @@ impl State {
             .header
             .parents
         {
-            self.dag_direct_support
+            self.support
+                .dag_direct_support
                 .entry((round, parent.clone()))
                 .or_default()
-                .insert(origin);
+                .add(origin, stake);
+            // Accepted children contribute one author to the combined branch,
+            // even when several middles or both edge kinds reach the target.
+            if let Some(middle) = self.observed.get(parent) {
+                for target in &middle.header.virtual_edges {
+                    self.support
+                        .dag_union_support
+                        .entry((round, target.clone()))
+                        .or_default()
+                        .add(origin, stake);
+                }
+            }
+        }
+        if let Some(prefix) = self.leader_prefix.as_mut() {
+            prefix.update_support(round, &self.support);
+            if prefix.contains(round, &digest) {
+                prefix.retry_leader(round);
+            }
         }
         self.wake_pending(round);
     }
@@ -553,13 +645,20 @@ impl State {
         });
         self.promotion_queue
             .retain(|digest| pinned.contains(digest) || retained.contains(digest));
-        self.observed_strong_support
+        self.support
+            .observed_strong_support
             .retain(|(round, _), _| *round >= gc_round);
-        self.dag_strong_support
+        self.support
+            .dag_strong_support
             .retain(|(round, _), _| *round >= gc_round);
-        self.observed_direct_support
+        self.support
+            .dag_union_support
             .retain(|(round, _), _| *round >= gc_round);
-        self.dag_direct_support
+        self.support
+            .observed_direct_support
+            .retain(|(round, _), _| *round >= gc_round);
+        self.support
+            .dag_direct_support
             .retain(|(round, _), _| *round >= gc_round);
         let missing_leaders = &self.missing_leader_requests;
         self.lock_witnesses.retain(|round, _| {
@@ -765,17 +864,48 @@ impl Consensus {
                 tx_output: OutputSender::Batch(tx_output),
                 genesis: Certificate::genesis(&committee),
             }
-            .run_with_leader_ingress(leaders, enabled)
+            .run_inputs(leaders, enabled, None)
             .await;
         });
     }
 
     async fn run(&mut self) {
         let (_closed, receiver) = mpsc::channel(1);
-        self.run_with_leader_ingress(receiver, false).await;
+        self.run_inputs(receiver, false, None).await;
     }
 
-    async fn run_with_leader_ingress(&mut self, mut leaders: Receiver<Header>, enabled: bool) {
+    pub fn spawn_batch_with_grade_ingress(
+        name: PublicKey,
+        committee: Committee,
+        gc_depth: Round,
+        ordinary: Receiver<primary::GradeEnvelope<ConsensusMessage>>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Vec<Certificate>>,
+        leaders: Receiver<Header>,
+        grade_one: Receiver<primary::GradeEnvelope<Certificate>>,
+        grade_two: Receiver<primary::GradeEnvelope<Certificate>>,
+    ) {
+        let grades = grade_pipeline::GradeInputs::new(ordinary, grade_one, grade_two);
+        tokio::spawn(async move {
+            let mut consensus = Self {
+                name,
+                genesis: Certificate::genesis(&committee),
+                committee,
+                gc_depth,
+                rx_primary: mpsc::channel(1).1,
+                tx_primary,
+                tx_output: OutputSender::Batch(tx_output),
+            };
+            consensus.run_inputs(leaders, true, Some(grades)).await;
+        });
+    }
+
+    async fn run_inputs(
+        &mut self,
+        mut leaders: Receiver<Header>,
+        enabled: bool,
+        mut grades: Option<grade_pipeline::GradeInputs>,
+    ) {
         #[cfg(feature = "benchmark")]
         info!("Benchmark ABA lifecycle version 1");
         // The consensus state (everything else is immutable).
@@ -828,6 +958,29 @@ impl Consensus {
         loop {
             state.promote_ready();
             self.flush_admission(&mut state).await;
+            // A repair, forced admission or early leader registration may have
+            // updated another row after the previous dispatch pass.
+            let dirty = state
+                .leader_prefix
+                .as_mut()
+                .map(LeaderPrefix::take_dirty)
+                .unwrap_or_default();
+            if !dirty.is_empty() {
+                for q in dirty {
+                    let one_active = q
+                        .checked_sub(1)
+                        .map_or(false, |r| state.aba_instances.contains_key(&r));
+                    let two_active = q
+                        .checked_sub(2)
+                        .map_or(false, |r| state.aba_instances.contains_key(&r));
+                    self.evaluate_commit_rule_one(q, &mut state, one_active)
+                        .await;
+                    self.evaluate_commit_rule_two(q, &mut state, two_active)
+                        .await;
+                }
+                self.flush_aba_outbox(&mut state).await;
+                continue;
+            }
             let next_leader_retry = state
                 .missing_leader_requests
                 .values()
@@ -841,8 +994,13 @@ impl Consensus {
                 )
                 .min()
                 .copied();
-            let message = tokio::select! {
-                message = self.rx_primary.recv() => match message {
+            let (message, _grade_before) = tokio::select! {
+                message = async {
+                    match &mut grades {
+                        Some(grades) => grades.recv().await,
+                        None => self.rx_primary.recv().await.map(|message| (message, None)),
+                    }
+                } => match message {
                     Some(message) => message,
                     None => break,
                 },
@@ -915,7 +1073,11 @@ impl Consensus {
                         let round = certificate.round();
                         let origin = certificate.origin();
                         let first = !state.observed.contains_key(&certificate.digest());
+                        #[cfg(feature = "benchmark")]
+                        let grade_digest = certificate.digest();
                         let owners = state.insert_grade_one(certificate);
+                        #[cfg(feature = "benchmark")]
+                        self.log_grade_applied(1, round, &grade_digest, origin, _grade_before);
                         (round, origin, first, state.promote_ready(), owners)
                     }
                     ConsensusMessage::GradeTwo(certificate) => {
@@ -924,6 +1086,14 @@ impl Consensus {
                         let first = !state.observed.contains_key(&certificate.digest());
                         let owners = state.observe(certificate.clone());
                         state.mark_grade_two(certificate.digest());
+                        #[cfg(feature = "benchmark")]
+                        self.log_grade_applied(
+                            2,
+                            round,
+                            &certificate.digest(),
+                            certificate.origin(),
+                            _grade_before,
+                        );
                         (
                             round,
                             certificate.origin(),
@@ -997,6 +1167,9 @@ impl Consensus {
                 }
                 self.ensure_aba_instance(observed_round, &mut state).await;
             }
+            if let Some(prefix) = state.leader_prefix.as_mut() {
+                affected_rounds.extend(prefix.take_dirty());
+            }
             for support_round in affected_rounds {
                 self.evaluate_commit_rule_one(support_round, &mut state, true)
                     .await;
@@ -1039,6 +1212,21 @@ impl Consensus {
             .retain(|leader_round| active_aba_instances.contains_key(leader_round));
         self.process_dirty_aba_instances(state).await;
         self.replay_lock_messages(state).await;
+    }
+
+    #[cfg(feature = "benchmark")]
+    fn log_grade_applied(
+        &self,
+        grade: u8,
+        round: Round,
+        digest: &Digest,
+        origin: PublicKey,
+        stamp: Option<(primary::GradeWatermark, u64)>,
+    ) {
+        if let Some((before, required_one)) = stamp {
+            info!("Benchmark grade applied grade {} round {} block {:?} leader {} ordinary_before {} one_before {} two_before {} required_one {}",
+                grade, round, digest, origin == self.ordering_leader_authority(round), before.ordinary, before.one, before.two, required_one);
+        }
     }
 
     async fn flush_aba_outbox(&mut self, state: &mut State) {
@@ -1221,6 +1409,14 @@ impl Consensus {
                     Box::pin(self.evaluate_commit_rule_one(leader_round + 1, state, false)).await;
                     Box::pin(self.evaluate_commit_rule_two(leader_round + 2, state, false)).await;
                     if state.aba_decisions.insert(leader_round, value).is_none() {
+                        if let Some(prefix) = state.leader_prefix.as_mut() {
+                            prefix.record_aba(
+                                leader_round,
+                                value,
+                                state.admission.finalized_prefix,
+                            );
+                            state.wake_pending(leader_round);
+                        }
                         if let Some(started_at) = state.aba_started_at.remove(&leader_round) {
                             #[cfg(feature = "benchmark")]
                             info!(
@@ -1341,7 +1537,12 @@ impl Consensus {
             .collect();
         for round in rounds {
             if state.skipped_leaders.contains(&round)
-                || state.aba_decisions.get(&round) != Some(&BinaryValue::One)
+                || state
+                    .leader_prefix
+                    .as_ref()
+                    .and_then(|prefix| prefix.decision(round))
+                    .or_else(|| state.aba_decisions.get(&round).copied())
+                    != Some(BinaryValue::One)
             {
                 state.missing_leader_requests.remove(&round);
                 continue;
@@ -1514,24 +1715,14 @@ impl Consensus {
         leader_digest: &Digest,
         state: &State,
     ) -> (Stake, Stake) {
-        let empty = HashSet::new();
-        let observed = state
-            .observed_direct_support
-            .get(&(round, leader_digest.clone()))
-            .unwrap_or(&empty);
-        let dag = state
-            .dag_direct_support
-            .get(&(round, leader_digest.clone()))
-            .unwrap_or(&empty);
-        let observed_stake = observed
-            .iter()
-            .map(|authority| self.committee.stake(authority))
-            .sum();
-        let dag_stake = dag
-            .iter()
-            .map(|authority| self.committee.stake(authority))
-            .sum();
-        (observed_stake, dag_stake)
+        if let Some(slot) = state
+            .leader_prefix
+            .as_ref()
+            .and_then(|p| p.evidence(round.saturating_sub(1), leader_digest))
+        {
+            return slot.one;
+        }
+        state.support.one(round, leader_digest)
     }
 
     /// Evaluate commit rule 1 using round `r` as support for the leader of
@@ -1645,7 +1836,14 @@ impl Consensus {
             None => return,
         }
 
-        if condition_three && !state.grade_two.contains(&leader_digest) {
+        // The cached union is monotone. On this one-time state transition,
+        // use the original predicate for every current formal-DAG author:
+        // confirmed strong evidence survives GC, a virtual path needs its middle.
+        if condition_three
+            && !state.grade_two.contains(&leader_digest)
+            && self.current_dag_union_stake(q, &leader_digest, state)
+                >= self.committee.quorum_threshold()
+        {
             debug!("Commit rule 2 forces grade 2 for {:?}", leader);
             state.mark_grade_two(leader_digest.clone());
             state.promote_ready();
@@ -1666,6 +1864,21 @@ impl Consensus {
         self.queue_leader_commit(leader, 2, state).await;
     }
 
+    fn current_dag_union_stake(&self, q: Round, digest: &Digest, state: &State) -> Stake {
+        let strong = state.support.dag_strong_support.get(&(q, digest.clone()));
+        state
+            .dag
+            .get(&q)
+            .into_iter()
+            .flat_map(|row| row.values())
+            .filter(|(_, block)| {
+                strong.map_or(false, |s| s.authors.contains(&block.origin()))
+                    || self.has_two_hop_virtual_path(block, digest, state)
+            })
+            .map(|(_, block)| self.committee.stake(&block.origin()))
+            .sum()
+    }
+
     /// Counts rule-2 support in round `q`, with each authority counted once.
     fn rule_two_support_stake(
         &self,
@@ -1673,39 +1886,14 @@ impl Consensus {
         leader_digest: &Digest,
         state: &State,
     ) -> (Stake, Stake, Stake) {
-        let empty = HashSet::new();
-        let dag_strong = state
-            .dag_strong_support
-            .get(&(q, leader_digest.clone()))
-            .unwrap_or(&empty);
-        // Dag already has one block per authority; count borrowed entries directly.
-        let dag_strong_or_virtual: Stake = state
-            .dag
-            .get(&q)
-            .into_iter()
-            .flat_map(|round| round.values())
-            .filter(|(_, block)| {
-                dag_strong.contains(&block.origin())
-                    || self.has_two_hop_virtual_path(block, leader_digest, state)
-            })
-            .map(|(_, block)| self.committee.stake(&block.origin()))
-            .sum();
-        let observed_strong = state
-            .observed_strong_support
-            .get(&(q, leader_digest.clone()))
-            .unwrap_or(&empty);
-
-        let stake = |authorities: &HashSet<PublicKey>| {
-            authorities
-                .iter()
-                .map(|authority| self.committee.stake(authority))
-                .sum()
-        };
-        (
-            stake(observed_strong),
-            stake(dag_strong),
-            dag_strong_or_virtual,
-        )
+        if let Some(slot) = state
+            .leader_prefix
+            .as_ref()
+            .and_then(|p| p.evidence(q.saturating_sub(2), leader_digest))
+        {
+            return slot.two;
+        }
+        state.support.two(q, leader_digest)
     }
 
     /// ABA compares round r+2 with round r; validated strong edges
@@ -1850,6 +2038,12 @@ impl Consensus {
             }
             let selected = state.pending_leaders.get(&ready_round).unwrap();
             let registration = if let Some(prefix) = state.leader_prefix.as_mut() {
+                // Rule 3 is eligible only after this row's formal ABA output.
+                if state.leader_commit_rules.get(&ready_round) == Some(&3)
+                    && prefix.decision(ready_round) != Some(BinaryValue::One)
+                {
+                    continue;
+                }
                 match prefix.select(selected) {
                     Some(entry) => Some(entry),
                     None => continue,

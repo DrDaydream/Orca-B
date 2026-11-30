@@ -7,6 +7,7 @@ mod aggregators;
 mod core;
 mod edge_metadata;
 mod garbage_collector;
+mod grade_ingress;
 mod header_waiter;
 mod helper;
 mod messages;
@@ -23,6 +24,7 @@ mod vote_sender;
 #[path = "tests/common.rs"]
 mod common;
 
+pub use crate::grade_ingress::{GradeEnvelope, GradeWatermark};
 pub use crate::messages::{
     AbaMessage, AbaMessageKind, AbaPhase, BinaryValue, Certificate, ConsensusCommand,
     ConsensusMessage, ConsensusNetworkMessage, GrbcPhase, GrbcVote, GrbcVoteBatch, Header,

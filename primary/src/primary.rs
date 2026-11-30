@@ -2,10 +2,11 @@
 use crate::core::Core;
 use crate::error::DagError;
 use crate::garbage_collector::GarbageCollector;
+use crate::grade_ingress::{ConsensusSender, GradeEnvelope};
 use crate::header_waiter::HeaderWaiter;
 use crate::helper::{Helper, RepairRequest};
 use crate::messages::{
-    ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcVote,
+    Certificate, ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcVote,
     GrbcVoteBatch as VoteBatch, Header,
 };
 use crate::payload_receiver::PayloadReceiver;
@@ -231,7 +232,7 @@ impl Primary {
             committee,
             parameters,
             store,
-            tx_consensus,
+            ConsensusSender::Ordinary(tx_consensus),
             rx_consensus,
             None,
         );
@@ -251,7 +252,29 @@ impl Primary {
             committee,
             parameters,
             store,
-            tx_consensus,
+            ConsensusSender::Ordinary(tx_consensus),
+            rx_consensus,
+            Some(leaders),
+        );
+    }
+
+    pub fn spawn_with_grade_ingress(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: Sender<GradeEnvelope<ConsensusMessage>>,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Sender<Header>,
+        grade_one: Sender<GradeEnvelope<Certificate>>,
+        grade_two: Sender<GradeEnvelope<Certificate>>,
+    ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            ConsensusSender::pipeline(tx_consensus, grade_one, grade_two),
             rx_consensus,
             Some(leaders),
         );
@@ -262,7 +285,7 @@ impl Primary {
         committee: Committee,
         parameters: Parameters,
         store: Store,
-        tx_consensus: Sender<ConsensusMessage>,
+        tx_consensus: ConsensusSender,
         rx_consensus: Receiver<ConsensusCommand>,
         leaders: Option<Sender<Header>>,
     ) {
@@ -481,7 +504,7 @@ struct PrimaryReceiverHandler {
 #[derive(Clone)]
 struct AbaReceiverHandler {
     committee: Committee,
-    tx_consensus: Sender<ConsensusMessage>,
+    tx_consensus: ConsensusSender,
     #[cfg(feature = "benchmark")]
     aba_bytes: AbaByteCounters,
 }

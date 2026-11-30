@@ -332,6 +332,290 @@ fn designates_one_leader_every_round() {
     }
 }
 
+#[tokio::test]
+async fn grade_pipeline_unrelated_grade_one_progresses_while_a_same_block_and_ordinary_fence_hold()
+{
+    use primary::{GradeEnvelope, GradeWatermark};
+    let (otx, ordinary) = channel(5);
+    let (gtx, one) = channel(5);
+    let (ftx, two) = channel(5);
+    let mut pipeline = grade_pipeline::GradeInputs::new(ordinary, one, two);
+    let authors = keys();
+    let (_, first) = mock_certificate(authors[0].0, 1, BTreeSet::new());
+    let (_, other) = mock_certificate(authors[1].0, 1, BTreeSet::new());
+    gtx.send(GradeEnvelope {
+        value: first.clone(),
+        before: GradeWatermark::default(),
+        required_one: 0,
+    })
+    .await
+    .unwrap();
+    ftx.send(GradeEnvelope {
+        value: first.clone(),
+        before: GradeWatermark {
+            ordinary: 0,
+            one: 1,
+            two: 0,
+        },
+        required_one: 1,
+    })
+    .await
+    .unwrap();
+    gtx.send(GradeEnvelope {
+        value: other.clone(),
+        before: GradeWatermark {
+            ordinary: 0,
+            one: 1,
+            two: 1,
+        },
+        required_one: 0,
+    })
+    .await
+    .unwrap();
+    otx.send(GradeEnvelope {
+        value: ConsensusMessage::RoundAdvanced(4),
+        before: GradeWatermark {
+            ordinary: 0,
+            one: 2,
+            two: 1,
+        },
+        required_one: 0,
+    })
+    .await
+    .unwrap();
+    drop((otx, gtx, ftx));
+    let m = pipeline.recv().await.unwrap().0;
+    assert!(matches!(m, ConsensusMessage::GradeOne(c) if c == first));
+    let m = pipeline.recv().await.unwrap().0;
+    assert!(matches!(m, ConsensusMessage::GradeOne(c) if c == other));
+    let m = pipeline.recv().await.unwrap().0;
+    assert!(matches!(m, ConsensusMessage::GradeTwo(c) if c == first));
+    assert!(matches!(
+        pipeline.recv().await.unwrap().0,
+        ConsensusMessage::RoundAdvanced(4)
+    ));
+    assert!(pipeline.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn grade_pipeline_alternates_ready_lanes_and_drains_a_closed_lane_while_another_is_idle() {
+    use primary::{GradeEnvelope, GradeWatermark};
+    let (_ordinary_tx, ordinary) = channel(4);
+    let (one_tx, one) = channel(4);
+    let (two_tx, two) = channel(4);
+    let mut pipeline = grade_pipeline::GradeInputs::new(ordinary, one, two);
+    let authors = keys();
+    let mut certificates = Vec::new();
+    for (i, (author, _)) in authors.iter().take(3).enumerate() {
+        let c = mock_certificate(*author, 1, BTreeSet::new()).1;
+        one_tx
+            .send(GradeEnvelope {
+                value: c.clone(),
+                before: GradeWatermark {
+                    one: i as u64,
+                    ..Default::default()
+                },
+                required_one: 0,
+            })
+            .await
+            .unwrap();
+        certificates.push(c);
+    }
+    for (i, c) in certificates.iter().enumerate() {
+        two_tx
+            .send(GradeEnvelope {
+                value: c.clone(),
+                before: GradeWatermark {
+                    one: 3,
+                    two: i as u64,
+                    ..Default::default()
+                },
+                required_one: i as u64 + 1,
+            })
+            .await
+            .unwrap();
+    }
+    drop((one_tx, two_tx));
+    // The first G2 is ineligible until G1(a). Both lanes then have runnable heads.
+    for (grade, index) in [(1, 0usize), (1, 1), (2, 0), (1, 2), (2, 1), (2, 2)]
+        .iter()
+        .copied()
+    {
+        let (message, stamp) = time::timeout(Duration::from_secs(2), pipeline.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, required) = stamp.unwrap();
+        let id = match (grade, message) {
+            (1, ConsensusMessage::GradeOne(c)) => {
+                assert_eq!(required, 0);
+                c.digest()
+            }
+            (2, ConsensusMessage::GradeTwo(c)) => {
+                assert_eq!(required, index as u64 + 1);
+                c.digest()
+            }
+            _ => panic!("unexpected grade order"),
+        };
+        assert_eq!(id, certificates[index].digest());
+    }
+}
+
+#[test]
+fn grade_pipeline_prefix_refreshes_weighted_support_for_each_exact_registered_digest() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let consensus = Consensus {
+        name: authors[0],
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary: channel(10).0,
+        tx_output: OutputSender::Individual(channel(10).0),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    state.leader_prefix = Some(LeaderPrefix::default());
+    state.admission.stakes.insert(authors[1], 5);
+    state.admission.stakes.insert(authors[2], 3);
+    let (id, leader) = mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    let mut other = leader.clone();
+    other.header.id = Digest([22; 32]);
+    let middle = mock_certificate(authors[1], 2, [id.clone()].iter().cloned().collect()).1;
+    let source = mock_certificate(authors[2], 3, [middle.digest()].iter().cloned().collect()).1;
+    state.observe(source.clone());
+    state.promote_to_dag(source);
+    state.observe(middle.clone()); // repair the earlier accepted child's two-hop support
+    consensus.register_prefix_header(leader.header.clone(), Source::Mirror, &mut state);
+    consensus.register_prefix_header(other.header.clone(), Source::Mirror, &mut state);
+    assert!(!state.observed.contains_key(&id));
+    let cached = |state: &State, digest: &Digest| {
+        let e = state
+            .leader_prefix
+            .as_ref()
+            .unwrap()
+            .evidence(1, digest)
+            .unwrap();
+        (e.one, e.two)
+    };
+    assert_eq!(cached(&state, &id), ((5, 0), (3, 3, 3)));
+    assert_eq!(cached(&state, &other.digest()), ((0, 0), (0, 0, 0)));
+    state.observe(middle.clone());
+    state.promote_to_dag(middle.clone());
+    state.promote_to_dag(middle);
+    assert_eq!(cached(&state, &id), ((5, 5), (3, 3, 3)));
+    assert_eq!(cached(&state, &other.digest()), ((0, 0), (0, 0, 0)));
+    assert!(state.committed_leaders.iter().all(|r| *r == 0));
+    assert!(!state.grade_two.contains(&id));
+    let prefix = state.leader_prefix.as_mut().unwrap();
+    assert_eq!(prefix.take_dirty(), [2, 3].iter().copied().collect());
+    prefix.record_aba(1, BinaryValue::One, 0);
+    assert_eq!(prefix.decision(1), Some(BinaryValue::One));
+    prefix.finish_round(1);
+    prefix.record_aba(1, BinaryValue::One, 1);
+    assert!(prefix.evidence(1, &id).is_none() && prefix.decision(1).is_none());
+}
+
+#[tokio::test]
+async fn grade_pipeline_only_forces_grade_two_for_the_original_dag_union_after_middle_gc() {
+    for lost_path_is_strong in [false, true].iter().copied() {
+        let committee = mock_committee();
+        let authors: Vec<_> = committee.authorities.keys().copied().collect();
+        let (tx_primary, _commands) = channel(30);
+        let (tx_output, _output) = channel(30);
+        let mut consensus = Consensus {
+            name: authors[0],
+            genesis: Certificate::genesis(&committee),
+            committee,
+            gc_depth: 50,
+            rx_primary: channel(1).1,
+            tx_primary,
+            tx_output: OutputSender::Individual(tx_output),
+        };
+        let mut state = State::new(consensus.genesis.clone());
+        let (id, leader) =
+            mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+        state.observe(leader.clone());
+        let parents: BTreeSet<_> = [id.clone()].iter().cloned().collect();
+        let (a, middle_a) = mock_certificate(authors[0], 2, parents.clone());
+        let (b, mut lost) = mock_certificate(authors[1], 2, BTreeSet::new());
+        if lost_path_is_strong {
+            lost.header.parents = parents;
+        } else {
+            lost.header.virtual_edges.insert(id.clone());
+        }
+        state.observe(middle_a);
+        state.observe(lost);
+        for (i, author) in authors.iter().take(3).enumerate() {
+            let parent = if i == 2 { b.clone() } else { a.clone() };
+            let tip = mock_certificate(*author, 3, [parent].iter().cloned().collect()).1;
+            state.observe(tip.clone());
+            state.promote_to_dag(tip);
+        }
+        state.observed.remove(&b);
+        assert_eq!(consensus.rule_two_support_stake(3, &id, &state).2, 3);
+        assert!(consensus
+            .build_lock(&leader, LockRule::DeferredAccepted, &state)
+            .is_some());
+        assert!(consensus
+            .build_lock(&leader, LockRule::DeferredVirtual, &state)
+            .is_none());
+        assert_eq!(
+            consensus.current_dag_union_stake(3, &id, &state),
+            if lost_path_is_strong { 3 } else { 2 }
+        );
+        consensus
+            .evaluate_commit_rule_two(3, &mut state, false)
+            .await;
+        assert_eq!(state.grade_two.contains(&id), lost_path_is_strong);
+        assert!(state.committed_leaders.contains(&1));
+    }
+}
+
+#[test]
+fn grade_pipeline_counts_confirmed_virtual_union_without_rescanning_middle_bodies() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let consensus = Consensus {
+        name: authors[0],
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary: channel(10).0,
+        tx_output: OutputSender::Individual(channel(10).0),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    let (target, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    state.observe(leader);
+    let (_, mut middle) = mock_certificate(authors[1], 2, BTreeSet::new());
+    middle.header.virtual_edges.insert(target.clone());
+    let (source_id, source) =
+        mock_certificate(authors[2], 3, [middle.digest()].iter().cloned().collect());
+    state.observe(source.clone());
+    state.promote_to_dag(source.clone());
+    assert_eq!(
+        consensus.rule_two_support_stake(3, &target, &state),
+        (0, 0, 0)
+    );
+    state.observe(middle.clone());
+    state.observe(middle.clone());
+    state.promote_to_dag(source);
+    assert_eq!(
+        consensus.rule_two_support_stake(3, &target, &state),
+        (0, 0, 1)
+    );
+    // A count already recorded from authenticated bodies is independent of
+    // the body cache; constructing a new signed witness still needs its evidence.
+    state.observed.remove(&middle.digest());
+    assert!(state.dag_digests.contains(&source_id));
+    assert_eq!(
+        consensus.rule_two_support_stake(3, &target, &state),
+        (0, 0, 1)
+    );
+}
+
 #[test]
 fn commit_rule_counts_observed_and_dag_strong_support_separately() {
     let committee = mock_committee();
@@ -468,7 +752,7 @@ fn strong_support_index_is_bounded_by_two_rounds() {
     }
     // A rule-2 or r+2 ABA query never needs support for more distant rounds.
     // Retained support entries must grow linearly with the observed window.
-    assert!(state.observed_strong_support.len() <= 20 * authorities.len());
+    assert!(state.support.observed_strong_support.len() <= 20 * authorities.len());
 }
 
 #[test]
@@ -497,7 +781,10 @@ fn two_hop_support_matches_reference_with_late_parents() {
                     })
                 });
                 let key = (source.round(), target_digest);
-                for index in [&state.observed_strong_support, &state.dag_strong_support] {
+                for index in [
+                    &state.support.observed_strong_support,
+                    &state.support.dag_strong_support,
+                ] {
                     assert_eq!(
                         index
                             .get(&key)
@@ -525,8 +812,8 @@ fn measure_strong_support_index() {
     eprintln!(
         "10 nodes x 80 rounds: {:?}, observed support keys {}, Dag support keys {}",
         started.elapsed(),
-        state.observed_strong_support.len(),
-        state.dag_strong_support.len()
+        state.support.observed_strong_support.len(),
+        state.support.dag_strong_support.len()
     );
 }
 
@@ -1483,6 +1770,11 @@ async fn leader_prefix_holes_skip_recovery_and_closed_side_keep_the_selected_dig
     let msg = ConsensusMessage::Recovered(leader.header.clone(), Vec::new());
     consensus.register_ordinary_prefix(&msg, &mut receiver, &mut state);
     state.observe(leader.clone());
+    state
+        .leader_prefix
+        .as_mut()
+        .unwrap()
+        .record_aba(2, BinaryValue::One, 0);
     consensus
         .queue_leader_commit(leader.clone(), 3, &mut state)
         .await;

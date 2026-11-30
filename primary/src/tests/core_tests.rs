@@ -61,7 +61,7 @@ impl Harness {
                 vote_batch: Vec::new().into_iter(),
                 tx_votes,
                 tx_cert_requests: tx_repairs,
-                tx_consensus: tx_events,
+                tx_consensus: ConsensusSender::Ordinary(tx_events),
                 tx_proposer: tx_parents,
                 rx_consensus: channel(1).1,
                 tx_cleanup,

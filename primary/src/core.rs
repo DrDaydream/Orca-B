@@ -1,6 +1,7 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::aggregators::GrbcVotesAggregator;
 use crate::error::{DagError, DagResult};
+use crate::grade_ingress::ConsensusSender;
 #[cfg(test)]
 use crate::messages::Proposal;
 use crate::messages::{
@@ -59,6 +60,11 @@ struct PendingHeader {
     stored: bool,
 }
 
+struct DeliveredGradeOne {
+    block: Certificate,
+    sequence: u64,
+}
+
 pub struct Core {
     /// The public key of this primary.
     name: PublicKey,
@@ -89,7 +95,7 @@ pub struct Core {
     tx_votes: Sender<VoteDispatch>,
     tx_cert_requests: Sender<crate::helper::RepairRequest>,
     /// Output all certificates to the consensus layer.
-    tx_consensus: Sender<ConsensusMessage>,
+    tx_consensus: ConsensusSender,
     /// Send valid a quorum of certificates' ids to the `Proposer` (along with their round).
     tx_proposer: Sender<ProposerMessage>,
     rx_consensus: Receiver<ConsensusCommand>,
@@ -127,7 +133,7 @@ pub struct Core {
     /// Highest parent round published to the proposer.
     parent_round: Round,
     /// Local records delivered after the ECHO quorum or READY relay threshold.
-    grade_one_certificates: HashMap<Digest, Certificate>,
+    grade_one_certificates: HashMap<Digest, DeliveredGradeOne>,
     /// Header IDs whose broadcast no longer needs local processing.
     completed: HashSet<Digest>,
     /// Accepted causal links, excluding virtual votes.
@@ -153,7 +159,7 @@ impl Core {
         in_flight: ProposalTracker,
         tx_votes: Sender<VoteDispatch>,
         tx_cert_requests: Sender<crate::helper::RepairRequest>,
-        tx_consensus: Sender<ConsensusMessage>,
+        tx_consensus: ConsensusSender,
         tx_proposer: Sender<ProposerMessage>,
         rx_consensus: Receiver<ConsensusCommand>,
         tx_cleanup: tokio::sync::watch::Sender<Round>,
@@ -645,6 +651,7 @@ impl Core {
         if let Some(block) = self
             .grade_one_certificates
             .values()
+            .map(|record| &record.block)
             .find(|block| block.round() == round && block.origin() == leader)
         {
             return self
@@ -792,23 +799,26 @@ impl Core {
         self.completed.contains(id)
     }
 
-    async fn deliver_grade_one(&mut self, header: &Header) -> DagResult<()> {
+    async fn deliver_grade_one(&mut self, header: &Header) -> DagResult<u64> {
         let block = Certificate {
             header: header.clone(),
             votes: Vec::new(),
         };
         let digest = block.digest();
-        if !self.grade_one_certificates.contains_key(&digest) {
-            self.grade_one_certificates.insert(digest, block.clone());
-            self.tx_consensus
-                .send(ConsensusMessage::GradeOne(block))
-                .await
-                .expect("Failed to deliver READY");
-            if header.round == self.parent_round {
-                self.publish_parent_set(header.round).await;
-            }
+        if let Some(record) = self.grade_one_certificates.get(&digest) {
+            return Ok(record.sequence);
         }
-        Ok(())
+        let sequence = self
+            .tx_consensus
+            .grade_one(block.clone())
+            .await
+            .expect("Failed to deliver READY");
+        self.grade_one_certificates
+            .insert(digest, DeliveredGradeOne { block, sequence });
+        if header.round == self.parent_round {
+            self.publish_parent_set(header.round).await;
+        }
+        Ok(sequence)
     }
 
     async fn process_certificate(&mut self, block: Certificate) -> DagResult<()> {
@@ -832,11 +842,11 @@ impl Core {
         if self.completed.contains(&block.header.id) {
             return Ok(());
         }
-        self.deliver_grade_one(&block.header).await?;
+        let required_one = self.deliver_grade_one(&block.header).await?;
         if self.record_completed(&block).await? {
             debug!("GRBC grade 2 delivered for {:?}", block);
             self.tx_consensus
-                .send(ConsensusMessage::GradeTwo(block.clone()))
+                .grade_two(block.clone(), required_one)
                 .await
                 .expect("Failed to send grade-2 certificate to consensus");
             self.on_local_finish(&block).await;
@@ -970,7 +980,8 @@ impl Core {
         let mut virtual_edges: Vec<_> = self
             .grade_one_certificates
             .iter()
-            .filter(|(_, block)| {
+            .filter(|(_, record)| {
+                let block = &record.block;
                 block.round() == round
                     && !row.contains_key(&block.origin())
                     && !self.completed.contains(&block.header.id)
@@ -990,7 +1001,8 @@ impl Core {
                 } else if formal.is_none() {
                     // A newly selected FINISH parent can precede its Accepted
                     // notification. Its verified header still names its causal history.
-                    if let Some(block) = self.grade_one_certificates.get(&digest) {
+                    if let Some(record) = self.grade_one_certificates.get(&digest) {
+                        let block = &record.block;
                         visit.extend(
                             block
                                 .header
@@ -1326,7 +1338,7 @@ impl Core {
             }
         });
         self.grade_one_certificates
-            .retain(|_, c| c.round() >= gc_round);
+            .retain(|_, record| record.block.round() >= gc_round);
         let oldest_jump_round = gc_round.max(self.parent_round);
         self.finish_jump_parents
             .retain(|round, _| *round >= oldest_jump_round);
