@@ -78,7 +78,6 @@ impl Harness {
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
-                proposal_repair_backoff: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -2546,60 +2545,4 @@ async fn awaiting_payload_deduplicates_remote_headers_in_proposal_processor() {
         .unwrap()
         .is_none());
     assert!(rx_sync.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn retry_missing_proposals_backs_off_and_batches_same_round_digests() {
-    let mut h = Harness::new("repair_backoff_batch", 0);
-    let mut headers = crate::common::headers();
-    let h1 = headers.remove(1);
-    let h2 = headers.remove(1);
-    assert_eq!(h1.round, h2.round);
-    let d1 = h1.block_digest();
-    let d2 = h2.block_digest();
-    let peers = committee().size() - 1;
-
-    h.core
-        .process_grbc_vote(votes(&h1, GrbcPhase::Echo).remove(1))
-        .await
-        .unwrap();
-    h.core
-        .process_grbc_vote(votes(&h2, GrbcPhase::Echo).remove(1))
-        .await
-        .unwrap();
-    h.core.cancel_handlers.clear();
-
-    // First retry batches both same-round digests into one request per peer.
-    h.core.retry_missing_proposals().await;
-    assert_eq!(h.core.cancel_handlers[&h1.round].len(), peers);
-    assert_eq!(
-        h.core.proposal_repair_backoff[&d1].1,
-        PROPOSAL_REPAIR_INITIAL_BACKOFF
-    );
-    assert_eq!(
-        h.core.proposal_repair_backoff[&d2].1,
-        PROPOSAL_REPAIR_INITIAL_BACKOFF
-    );
-
-    // Immediate second tick is suppressed by backoff.
-    h.core.retry_missing_proposals().await;
-    assert_eq!(h.core.cancel_handlers[&h1.round].len(), peers);
-
-    // Once d1's backoff expires, only d1 is retried and its delay doubles.
-    h.core.proposal_repair_backoff.get_mut(&d1).unwrap().0 =
-        Instant::now() - Duration::from_millis(1);
-    h.core.retry_missing_proposals().await;
-    assert_eq!(h.core.cancel_handlers[&h1.round].len(), 2 * peers);
-    assert_eq!(
-        h.core.proposal_repair_backoff[&d1].1,
-        PROPOSAL_REPAIR_INITIAL_BACKOFF * 2
-    );
-
-    // Storing h1 removes its backoff entry.
-    let stored = StoredProposalHeader::store(&mut h.core.store, h1, None)
-        .await
-        .unwrap();
-    h.core.process_stored_proposal(stored).await.unwrap();
-    assert!(!h.core.proposal_repair_backoff.contains_key(&d1));
-    assert!(h.core.proposal_repair_backoff.contains_key(&d2));
 }

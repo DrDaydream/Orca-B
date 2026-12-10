@@ -43,8 +43,6 @@ const VERIFIED_VOTES_PER_TURN: usize = 8;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
 const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
-const PROPOSAL_REPAIR_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-const PROPOSAL_REPAIR_MAX_BACKOFF: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct SavedVotes {
@@ -130,7 +128,6 @@ pub struct Core {
     local_votes: HashMap<Digest, SavedVotes>,
     deferred_vote_blocks: usize,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
-    proposal_repair_backoff: HashMap<Digest, (Instant, Duration)>,
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
     accepted: BTreeMap<Round, BTreeMap<PublicKey, Digest>>,
@@ -215,7 +212,6 @@ impl Core {
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
-                proposal_repair_backoff: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -284,7 +280,6 @@ impl Core {
         }
         if stored {
             self.missing_proposals.remove(&block_digest);
-            self.proposal_repair_backoff.remove(&block_digest);
         }
         if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
             pending.stored |= stored;
@@ -363,9 +358,7 @@ impl Core {
             for vote in votes {
                 // Arrival resolves this header ID, including repair requests
                 // created by signed votes with inconsistent round/origin fields.
-                let vote_digest = vote.block_digest();
-                self.missing_proposals.remove(&vote_digest);
-                self.proposal_repair_backoff.remove(&vote_digest);
+                self.missing_proposals.remove(&vote.block_digest());
                 // Invalid buffered metadata must not crash the primary or discard
                 // the remaining valid votes in the same queue.
                 if let Err(error) = self.record_vote(&vote) {
@@ -1313,36 +1306,16 @@ impl Core {
     }
 
     async fn retry_missing_proposals(&mut self) {
-        let now = Instant::now();
-        let mut due = HashMap::<Round, Vec<Digest>>::new();
-        for (digest, (round, since)) in &self.missing_proposals {
-            if since.elapsed() < PROPOSAL_REPAIR_GRACE && self.in_flight.contains(digest) {
-                continue;
-            }
-            if self
-                .proposal_repair_backoff
-                .get(digest)
-                .map_or(false, |(next_retry, _)| now < *next_retry)
-            {
-                continue;
-            }
-            due.entry(*round).or_default().push(digest.clone());
-        }
-        for (round, mut digests) in due {
-            digests.sort_unstable();
-            for digest in &digests {
-                let next_delay = self
-                    .proposal_repair_backoff
-                    .get(digest)
-                    .map_or(PROPOSAL_REPAIR_INITIAL_BACKOFF, |(_, delay)| {
-                        (*delay * 2).min(PROPOSAL_REPAIR_MAX_BACKOFF)
-                    });
-                self.proposal_repair_backoff
-                    .insert(digest.clone(), (now + next_delay, next_delay));
-            }
-            for chunk in digests.chunks(128) {
-                self.request_proposals(chunk.to_vec(), round, None);
-            }
+        let pending: Vec<_> = self
+            .missing_proposals
+            .iter()
+            .filter(|(digest, (_, since))| {
+                since.elapsed() >= PROPOSAL_REPAIR_GRACE || !self.in_flight.contains(digest)
+            })
+            .map(|(digest, (round, _))| (digest.clone(), *round))
+            .collect();
+        for (digest, round) in pending {
+            self.request_proposals(vec![digest], round, None);
         }
     }
 
@@ -1499,9 +1472,6 @@ impl Core {
             .retain(|id, _| headers.contains_key(id));
         self.missing_proposals
             .retain(|_, (round, _)| *round >= gc_round);
-        let missing = &self.missing_proposals;
-        self.proposal_repair_backoff
-            .retain(|digest, _| missing.contains_key(digest));
         self.local_votes
             .retain(|_, saved| saved.votes.first().map_or(false, |v| v.round >= gc_round));
         self.deferred_vote_blocks = self
