@@ -74,12 +74,10 @@ impl Store {
     ) -> StoreResult<Self> {
         let mut obligations = ReadWaiters::new();
         let (tx, mut rx) = channel(channel_capacity);
-        // RocksDB reads, writes, and compactions may block. Keep FIFO ordering
-        // on a dedicated blocking worker without stalling Tokio reactor tasks.
-        tokio::task::spawn_blocking(move || {
+        tokio::spawn(async move {
             // HeaderWaiter cancels incomplete reads during GC, including keys that may never arrive.
             let mut next_prune = Instant::now() + Duration::from_secs(1);
-            while let Some(command) = rx.blocking_recv() {
+            while let Some(command) = rx.recv().await {
                 if !obligations.is_empty() && Instant::now() >= next_prune {
                     obligations.retain(|_, waiters| {
                         waiters.retain(|waiter| !waiter.is_closed());

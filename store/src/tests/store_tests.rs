@@ -3,7 +3,7 @@ use super::*;
 use std::fs;
 
 #[test]
-fn store_processes_writes_on_blocking_worker() {
+fn store_processes_writes_on_the_async_runtime() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -20,7 +20,7 @@ fn store_processes_writes_on_blocking_worker() {
         store.write(vec![4], vec![9]).await;
         assert_eq!(store.read(vec![4]).await.unwrap(), Some(vec![9]));
     });
-    assert!(started_thread.load(Ordering::SeqCst));
+    assert!(!started_thread.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
