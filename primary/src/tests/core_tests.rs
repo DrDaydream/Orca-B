@@ -92,7 +92,6 @@ impl Harness {
                 parent_reads: JoinSet::new(),
                 causal_edges: HashMap::new(),
                 network: ReliableSender::new(),
-                repair_cursor: 0,
                 cancel_handlers: HashMap::new(),
             },
             events,

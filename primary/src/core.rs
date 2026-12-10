@@ -40,7 +40,6 @@ pub mod core_tests;
 const CORE_WORK_BUDGET: usize = 32;
 const NETWORK_WORK_PER_TURN: usize = 8;
 const VERIFIED_VOTES_PER_TURN: usize = 8;
-const REPAIR_FANOUT: usize = 3;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
 const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
@@ -146,8 +145,6 @@ pub struct Core {
     causal_edges: HashMap<Digest, Vec<Digest>>,
     /// Sender only for small synchronization requests.
     network: ReliableSender,
-    /// Rotating offset for bounded-fanout repair requests.
-    repair_cursor: usize,
     /// Keeps the cancel handlers of the messages we sent.
     cancel_handlers: HashMap<Round, Vec<CancelHandler>>,
 }
@@ -224,7 +221,6 @@ impl Core {
                 completed: HashSet::new(),
                 causal_edges: HashMap::new(),
                 network: ReliableSender::new(),
-                repair_cursor: 0,
                 cancel_handlers: HashMap::with_capacity(2 * gc_depth as usize),
             }
             .run()
@@ -949,23 +945,13 @@ impl Core {
         round: Round,
         peer: Option<PublicKey>,
     ) {
-        let others = self.committee.others_primaries(&self.name);
-        let addresses: Vec<_> = match peer {
-            Some(target) => others
-                .iter()
-                .filter(|(name, _)| *name == target)
-                .map(|(_, authority)| authority.primary_to_primary)
-                .collect(),
-            None if others.is_empty() => Vec::new(),
-            None => {
-                let count = REPAIR_FANOUT.min(others.len());
-                let start = self.repair_cursor % others.len();
-                self.repair_cursor = (start + count) % others.len();
-                (0..count)
-                    .map(|offset| others[(start + offset) % others.len()].1.primary_to_primary)
-                    .collect()
-            }
-        };
+        let addresses = self
+            .committee
+            .others_primaries(&self.name)
+            .iter()
+            .filter(|(name, _)| peer.map_or(true, |peer| peer == *name))
+            .map(|(_, authority)| authority.primary_to_primary)
+            .collect();
         let bytes = bincode::serialize(&message).expect("Failed to serialize proposal request");
         // The request is retried by its originating protocol timer.
         let (handlers, _) = try_broadcast(&mut self.network, addresses, Bytes::from(bytes));
