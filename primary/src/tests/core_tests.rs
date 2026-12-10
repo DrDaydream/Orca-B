@@ -78,6 +78,7 @@ impl Harness {
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
+                proposal_repair_backoff: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -114,7 +115,7 @@ impl Harness {
     async fn supply_metadata(&mut self, header: &Header) {
         header.verify(&self.core.committee).unwrap();
         self.core
-            .process_stored_proposal(StoredProposalHeader::Metadata(header.clone()))
+            .process_stored_proposal(StoredProposalHeader::Metadata(header.clone(), false))
             .await
             .unwrap();
     }
@@ -2458,4 +2459,147 @@ async fn missing_worker_batches_are_repaired_before_echo_without_blocking_other_
     .await
     .unwrap();
     run.abort();
+}
+
+#[tokio::test]
+async fn awaiting_payload_deduplicates_remote_headers_in_proposal_processor() {
+    use crate::header_waiter::WaiterMessage;
+    use crate::proposal_processor::spawn_proposal_processors;
+    use tokio::time::{timeout, Duration};
+
+    let h = Harness::new("awaiting_payload_dedup_a1", 1);
+    let mut p = proposal();
+    let (author, secret) = keys().remove(0);
+    p.header.author = author;
+    let batch_digest = Digest([55; 32]);
+    p.header.payload.insert(batch_digest.clone(), 0);
+    p.header.id = p.header.digest();
+    p.header.signature = Signature::new(&p.header.id, &secret);
+
+    let (tx_remote, rx_remote) = channel(8);
+    let (tx_stored, mut rx_stored) = channel(8);
+    let (tx_sync, mut rx_sync) = channel(8);
+    let sync = Synchronizer::new(h.core.name, h.core.store.clone(), tx_sync);
+    sync.edges.seed_genesis(&h.core.committee);
+    spawn_proposal_processors(
+        h.core.name,
+        h.core.committee.as_ref().clone(),
+        h.core.store.clone(),
+        h.core.consensus_round.clone(),
+        50,
+        rx_remote,
+        sync,
+        channel(1).1,
+        CoreHeaderSender::new(tx_stored, None),
+        h.core.in_flight.clone(),
+    );
+
+    tx_remote
+        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
+        .await
+        .unwrap();
+    match timeout(Duration::from_secs(5), rx_sync.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WaiterMessage::SyncBatches(missing, header) => {
+            assert_eq!(header.id, p.header.id);
+            assert_eq!(missing.get(&batch_digest), Some(&0));
+        }
+        other => panic!("Unexpected waiter message: {:?}", other),
+    }
+    let first = timeout(Duration::from_secs(5), rx_stored.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (hdr, is_stored, _) = first.enter_core();
+    assert_eq!(hdr.id, p.header.id);
+    assert!(!is_stored);
+
+    // Duplicate remote copies of the same awaiting-payload header must be dropped.
+    let ready = crate::common::headers()
+        .into_iter()
+        .find(|hdr| hdr.author != h.core.name && hdr.id != p.header.id)
+        .unwrap();
+    tx_remote
+        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
+        .await
+        .unwrap();
+    tx_remote
+        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
+        .await
+        .unwrap();
+    tx_remote
+        .send((ready.clone(), h.core.in_flight.track(&ready)))
+        .await
+        .unwrap();
+    drop(tx_remote);
+
+    let next = timeout(Duration::from_secs(5), rx_stored.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.enter_core().0.id, ready.id);
+    assert!(timeout(Duration::from_secs(5), rx_stored.recv())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(rx_sync.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn retry_missing_proposals_backs_off_and_batches_same_round_digests() {
+    let mut h = Harness::new("repair_backoff_batch", 0);
+    let mut headers = crate::common::headers();
+    let h1 = headers.remove(1);
+    let h2 = headers.remove(1);
+    assert_eq!(h1.round, h2.round);
+    let d1 = h1.block_digest();
+    let d2 = h2.block_digest();
+    let peers = committee().size() - 1;
+
+    h.core
+        .process_grbc_vote(votes(&h1, GrbcPhase::Echo).remove(1))
+        .await
+        .unwrap();
+    h.core
+        .process_grbc_vote(votes(&h2, GrbcPhase::Echo).remove(1))
+        .await
+        .unwrap();
+    h.core.cancel_handlers.clear();
+
+    // First retry batches both same-round digests into one request per peer.
+    h.core.retry_missing_proposals().await;
+    assert_eq!(h.core.cancel_handlers[&h1.round].len(), peers);
+    assert_eq!(
+        h.core.proposal_repair_backoff[&d1].1,
+        PROPOSAL_REPAIR_INITIAL_BACKOFF
+    );
+    assert_eq!(
+        h.core.proposal_repair_backoff[&d2].1,
+        PROPOSAL_REPAIR_INITIAL_BACKOFF
+    );
+
+    // Immediate second tick is suppressed by backoff.
+    h.core.retry_missing_proposals().await;
+    assert_eq!(h.core.cancel_handlers[&h1.round].len(), peers);
+
+    // Once d1's backoff expires, only d1 is retried and its delay doubles.
+    h.core.proposal_repair_backoff.get_mut(&d1).unwrap().0 =
+        Instant::now() - Duration::from_millis(1);
+    h.core.retry_missing_proposals().await;
+    assert_eq!(h.core.cancel_handlers[&h1.round].len(), 2 * peers);
+    assert_eq!(
+        h.core.proposal_repair_backoff[&d1].1,
+        PROPOSAL_REPAIR_INITIAL_BACKOFF * 2
+    );
+
+    // Storing h1 removes its backoff entry.
+    let stored = StoredProposalHeader::store(&mut h.core.store, h1, None)
+        .await
+        .unwrap();
+    h.core.process_stored_proposal(stored).await.unwrap();
+    assert!(!h.core.proposal_repair_backoff.contains_key(&d1));
+    assert!(h.core.proposal_repair_backoff.contains_key(&d2));
 }
