@@ -143,17 +143,26 @@ impl<C: CommonCoin> Aba<C> {
         actions
     }
 
+    fn decide_stake(&self, value: BinaryValue) -> Stake {
+        self.decide_senders[value.index()]
+            .iter()
+            .map(|name| self.committee.stake(name))
+            .sum()
+    }
+
     fn send_decide(&mut self, value: BinaryValue, actions: &mut Vec<AbaAction>) {
-        if self.decide_sent {
-            return;
+        if !self.decide_sent {
+            self.decide_sent = true;
+            actions.push(AbaAction::Broadcast(AbaMessage {
+                instance: self.instance,
+                round: self.round,
+                kind: AbaMessageKind::Decide(value),
+            }));
+            self.decide_senders[value.index()].insert(self.name);
         }
-        self.decide_sent = true;
-        actions.push(AbaAction::Broadcast(AbaMessage {
-            instance: self.instance,
-            round: self.round,
-            kind: AbaMessageKind::Decide(value),
-        }));
-        self.decide_senders[value.index()].insert(self.name);
+        if self.decide_stake(value) >= self.committee.quorum_threshold() {
+            self.decision_certified = true;
+        }
     }
 
     fn accept_decide(
@@ -163,25 +172,21 @@ impl<C: CommonCoin> Aba<C> {
         actions: &mut Vec<AbaAction>,
     ) {
         self.decide_senders[value.index()].insert(sender);
-        let stake: Stake = self.decide_senders[value.index()]
-            .iter()
-            .map(|name| self.committee.stake(name))
-            .sum();
-        if stake < self.committee.validity_threshold() {
+        if self.decide_stake(value) < self.committee.validity_threshold() {
             return;
         }
         if self.decision.map_or(false, |decision| decision != value) {
             return;
         }
 
-        // At least one of f+1 authenticated senders is honest, and honest
-        // nodes vote DECIDE only after the ABA decision rule fires.
-        self.send_decide(value, actions);
+        // f+1 authenticated DECIDE votes guarantee at least one honest voter,
+        // allowing local decision and amplification. Retiring the instance
+        // requires 2f+1 DECIDE votes (at least f+1 honest broadcasters).
         if self.decision.is_none() {
             self.decision = Some(value);
             actions.push(AbaAction::Decide(value));
         }
-        self.decision_certified = true;
+        self.send_decide(value, actions);
     }
 
     fn send_bval(&mut self, round: AbaRound, value: BinaryValue, actions: &mut Vec<AbaAction>) {
@@ -433,6 +438,30 @@ mod tests {
         let actions = node.handle_message(keys[2], decide);
         assert!(actions.contains(&AbaAction::Decide(BinaryValue::One)));
         assert_eq!(node.decision(), Some(BinaryValue::One));
+        // keys[1] + keys[2] + self (keys[0]) reaches 2f+1 = 3.
+        assert!(node.decision_certified());
+    }
+
+    #[test]
+    fn aba_does_not_retire_on_f_plus_one_decides_including_self() {
+        let (committee, keys) = fixture();
+        let mut node = Aba::new(committee, keys[0], 3, DeterministicCoin::new(0));
+        // Locally send our own DECIDE (1 vote), then receive 1 Byzantine DECIDE
+        // (total f+1 = 2). The node must not certify/retire before 2f+1 = 3.
+        let mut actions = Vec::new();
+        node.send_decide(BinaryValue::One, &mut actions);
+        node.decision = Some(BinaryValue::One);
+        assert!(!node.decision_certified());
+
+        let decide = AbaMessage {
+            instance: 3,
+            round: 0,
+            kind: AbaMessageKind::Decide(BinaryValue::One),
+        };
+        let _ = node.handle_message(keys[1], decide.clone());
+        assert!(!node.decision_certified());
+
+        let _ = node.handle_message(keys[2], decide);
         assert!(node.decision_certified());
     }
 }

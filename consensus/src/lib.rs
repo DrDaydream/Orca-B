@@ -134,8 +134,6 @@ struct State {
     /// Leaders made commit-ready directly by rules 1 or 2. ABA can help
     /// propagate input 1 but can never override this local fast-path result.
     direct_commit_ready: HashSet<Round>,
-    /// Skipped proposer rounds resolved directly before this node needed ABA.
-    direct_without_aba: HashSet<Round>,
     /// Highest leader round whose r+3 deadline has been processed. This keeps
     /// zero-input handling incremental instead of rescanning round 1 onward.
     zero_input_checked_through: Round,
@@ -228,7 +226,6 @@ impl State {
             aba_outbox: Vec::new(),
             missing_leader_requests: HashMap::new(),
             direct_commit_ready: HashSet::new(),
-            direct_without_aba: HashSet::new(),
             zero_input_checked_through: 0,
             highest_entered_round: 1,
             #[cfg(feature = "benchmark")]
@@ -687,9 +684,6 @@ impl State {
         });
         self.direct_commit_ready
             .retain(|round| *round >= gc_round || active_aba.contains(round));
-        let finalized = self.admission.finalized_prefix;
-        self.direct_without_aba
-            .retain(|round| *round >= gc_round || *round > finalized);
         self.leaders.retain(|round, _| *round >= gc_round);
         self.adversarial_leaders
             .retain(|round, _| *round >= gc_round);
@@ -1030,10 +1024,9 @@ impl Consensus {
             if enabled {
                 self.register_ordinary_prefix(&message, &mut leaders, &mut state);
             }
-            if let ConsensusMessage::RoundAdvanced(round) = message {
-                if round > state.highest_entered_round {
-                    self.on_round_advanced(round, &mut state).await;
-                }
+            if let ConsensusMessage::RoundAdvanced(_round) = message {
+                // Closing ABA inputs requires a formally accepted DAG quorum at
+                // round r+2 and is driven strictly by `flush_admission`.
                 continue;
             }
             if let ConsensusMessage::ProposerJump { from, to } = message {
@@ -1182,6 +1175,10 @@ impl Consensus {
                 self.drain_ready_leaders(&mut state).await;
             }
             self.process_dirty_aba_instances(&mut state).await;
+            if state.zero_input_checked_through < state.highest_entered_round.saturating_sub(3) {
+                self.input_zero_at_round_end(state.highest_entered_round, &mut state)
+                    .await;
+            }
             self.flush_aba_outbox(&mut state).await;
         }
     }
@@ -1212,6 +1209,10 @@ impl Consensus {
             .retain(|leader_round| active_aba_instances.contains_key(leader_round));
         self.process_dirty_aba_instances(state).await;
         self.replay_lock_messages(state).await;
+        if state.zero_input_checked_through < state.highest_entered_round.saturating_sub(3) {
+            self.input_zero_at_round_end(state.highest_entered_round, state)
+                .await;
+        }
     }
 
     #[cfg(feature = "benchmark")]
@@ -1245,7 +1246,6 @@ impl Consensus {
 
     async fn ensure_aba_instance(&mut self, leader_round: Round, state: &mut State) {
         if leader_round == 0
-            || state.direct_without_aba.contains(&leader_round)
             || state.aba_decisions.contains_key(&leader_round)
             || (leader_round <= state.admission.finalized_prefix
                 && leader_round < state.last_committed_round.saturating_sub(self.gc_depth))
@@ -1302,8 +1302,7 @@ impl Consensus {
             return;
         }
         if !state.aba_instances.contains_key(&instance) {
-            if state.direct_without_aba.contains(&instance)
-                || state.aba_decisions.contains_key(&instance)
+            if state.aba_decisions.contains_key(&instance)
                 || (instance <= state.admission.finalized_prefix
                     && instance < state.last_committed_round.saturating_sub(self.gc_depth))
             {
@@ -1455,13 +1454,11 @@ impl Consensus {
         let aba_rule = 3;
         match value {
             BinaryValue::Zero => {
-                if state.direct_commit_ready.contains(&leader_round) {
-                    debug!(
-                        "Ignoring ABA 0 for directly commit-ready leader round {}",
-                        leader_round
-                    );
-                    return;
-                }
+                assert!(
+                    !state.direct_commit_ready.contains(&leader_round),
+                    "Safety violation: ABA decided 0 for directly commit-ready leader round {}",
+                    leader_round
+                );
                 debug!("ABA skips leader round {}", leader_round);
                 self.mark_rule_skipped(leader_round, aba_rule, state);
                 self.drain_ready_leaders(state).await;
@@ -1671,12 +1668,59 @@ impl Consensus {
         }
     }
 
+    fn unobserved_virtual_leader_target(
+        &self,
+        leader_round: Round,
+        state: &State,
+    ) -> Option<Digest> {
+        let support_round = leader_round + 2;
+        let mut support: HashMap<Digest, Stake> = HashMap::new();
+        for (author, (_, block)) in state.dag.get(&support_round).into_iter().flatten() {
+            let weight = self.committee.stake(author);
+            let mut targets_for_author = HashSet::new();
+            for parent in &block.header.parents {
+                if let Some(targets) = state.admission.virtual_leader_targets.get(parent) {
+                    for target in targets {
+                        if !state.observed.contains_key(target) {
+                            targets_for_author.insert(target.clone());
+                        }
+                    }
+                }
+            }
+            for target in targets_for_author {
+                let entry = support.entry(target.clone()).or_default();
+                *entry += weight;
+                if *entry >= self.committee.validity_threshold() {
+                    return Some(target);
+                }
+            }
+        }
+        None
+    }
+
     async fn input_zero_at_round_end(&mut self, current_round: Round, state: &mut State) {
         let deadline = current_round.saturating_sub(3);
+        let mut next_checked = state.zero_input_checked_through;
         for leader_round in state.zero_input_checked_through.saturating_add(1)..=deadline {
-            if !state.aba_inputs.contains(&leader_round)
-                && !state.direct_without_aba.contains(&leader_round)
-            {
+            // Closing ABA_r with 0 requires a formally accepted quorum at r+2
+            // so Lemma 6 (direct-votes inheritance) holds deterministically.
+            let support_stake: Stake = state
+                .dag
+                .get(&(leader_round + 2))
+                .into_iter()
+                .flat_map(|row| row.keys())
+                .map(|name| self.committee.stake(name))
+                .sum();
+            if support_stake < self.committee.quorum_threshold() {
+                break;
+            }
+            if !state.aba_inputs.contains(&leader_round) {
+                self.evaluate_commit_rule_one(leader_round + 1, state, true)
+                    .await;
+                self.evaluate_commit_rule_two(leader_round + 2, state, true)
+                    .await;
+            }
+            if !state.aba_inputs.contains(&leader_round) {
                 let witness = self
                     .observed_leader(leader_round, state)
                     .and_then(|leader| {
@@ -1684,20 +1728,34 @@ impl Consensus {
                             .iter()
                             .find_map(|rule| self.build_lock(&leader, rule.clone(), state))
                     });
-                let value = if state.direct_commit_ready.contains(&leader_round)
+                if let Some(witness) = witness {
+                    state.lock_witnesses.insert(leader_round, witness);
+                    self.offer_aba_input(leader_round, BinaryValue::One, state)
+                        .await;
+                } else if state.direct_commit_ready.contains(&leader_round)
                     && state.lock_witnesses.contains_key(&leader_round)
                 {
-                    BinaryValue::One
-                } else if let Some(witness) = witness {
-                    state.lock_witnesses.insert(leader_round, witness);
-                    BinaryValue::One
+                    self.offer_aba_input(leader_round, BinaryValue::One, state)
+                        .await;
+                } else if let Some(missing_target) =
+                    self.unobserved_virtual_leader_target(leader_round, state)
+                {
+                    // f+1 accepted round-(r+2) vertices reference an unobserved
+                    // round-r leader via virtual paths. Recover it before closing.
+                    state
+                        .admission
+                        .requests
+                        .entry(missing_target)
+                        .or_insert_with(|| (leader_round, Instant::now()));
+                    break;
                 } else {
-                    BinaryValue::Zero
-                };
-                self.offer_aba_input(leader_round, value, state).await;
+                    self.offer_aba_input(leader_round, BinaryValue::Zero, state)
+                        .await;
+                }
             }
+            next_checked = leader_round;
         }
-        state.zero_input_checked_through = state.zero_input_checked_through.max(deadline);
+        state.zero_input_checked_through = state.zero_input_checked_through.max(next_checked);
     }
 
     /// Deterministically designates one authority as leader for every round.

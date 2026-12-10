@@ -62,14 +62,6 @@ impl Consensus {
         // The proposer can trail admission. Its own range, not the consensus
         // watermark, identifies the intermediate rounds for this notification.
         for round in from.saturating_add(1)..to {
-            if state.aba_instances.contains_key(&round) {
-                existing += 1;
-                continue;
-            }
-            if state.direct_without_aba.contains(&round) {
-                direct += 1;
-                continue;
-            }
             if state.aba_decisions.contains_key(&round)
                 || state.skipped_leaders.contains(&round)
                 || (round <= state.admission.finalized_prefix
@@ -78,35 +70,36 @@ impl Consensus {
                 terminal += 1;
                 continue;
             }
-            // Check existing evidence without injecting an ABA value or opening an instance.
-            self.evaluate_commit_rule_one(round + 1, state, false).await;
+            let had_instance = state.aba_instances.contains_key(&round);
+            // Fast-path evaluation must still propagate input 1 to ABA_r so
+            // peers that did not observe the fast path can terminate ABA_r.
+            self.evaluate_commit_rule_one(round + 1, state, true).await;
             if !state.direct_commit_ready.contains(&round) {
                 if let Some(support) = round.checked_add(2) {
-                    self.evaluate_commit_rule_two(support, state, false).await;
+                    self.evaluate_commit_rule_two(support, state, true).await;
                 }
             }
-            if state.direct_commit_ready.contains(&round)
-                || matches!(state.leader_commit_rules.get(&round), Some(1 | 2))
-            {
-                state.direct_without_aba.insert(round);
-                state.buffered_aba.remove(&round);
+            if state.direct_commit_ready.contains(&round) {
+                if state.lock_witnesses.contains_key(&round) && !state.aba_inputs.contains(&round) {
+                    self.offer_aba_input(round, BinaryValue::One, state).await;
+                }
                 direct += 1;
-            } else if round <= state.admission.finalized_prefix
-                || state.committed_leaders.contains(&round)
-            {
-                terminal += 1;
-            } else {
+            } else if had_instance {
+                existing += 1;
+            } else if !state.aba_decisions.contains_key(&round) {
                 self.ensure_aba_instance(round, state).await;
                 started += 1;
+            } else {
+                terminal += 1;
             }
         }
         #[cfg(feature = "benchmark")]
-        info!("Benchmark proposer jump ABA from {} to {} skipped {} direct_only {} new {} existing {} terminal {}",
+        info!("Benchmark proposer jump ABA from {} to {} skipped {} direct_aba {} new {} existing {} terminal {}",
             from, to, to.saturating_sub(from).saturating_sub(1), direct, started, existing, terminal);
         #[cfg(not(feature = "benchmark"))]
         let _ = (started, existing, direct, terminal);
-        // Deadline input and validated locks follow the ordinary round-advance path.
-        self.on_round_advanced(to, state).await;
+        // Do NOT close ABA inputs to 0 here: closing requires a formally
+        // accepted DAG quorum at r+2 and is driven strictly by `flush_admission`.
         self.flush_aba_outbox(state).await;
     }
 

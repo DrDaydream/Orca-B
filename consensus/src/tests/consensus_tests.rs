@@ -922,10 +922,13 @@ async fn proposer_jump_preserves_old_aba_and_classifies_only_skipped_leaders() {
     consensus.on_proposer_jump(1, 7, &mut state).await;
     assert_eq!(state.leader_commit_rules.get(&2), Some(&1));
     assert_eq!(state.leader_commit_rules.get(&3), Some(&2));
+    // Fast-committed rounds must still participate in ABA with input 1 and
+    // their LockWitness so slower peers can terminate ABA.
     for direct in [2, 3] {
-        assert!(!state.aba_instances.contains_key(&direct));
-        assert!(!state.aba_started_at.contains_key(&direct));
-        assert!(!state.aba_inputs.contains(&direct));
+        assert!(state.aba_instances.contains_key(&direct));
+        assert!(state.aba_started_at.contains_key(&direct));
+        assert!(state.aba_inputs.contains(&direct));
+        assert!(state.lock_witnesses.contains_key(&direct));
         assert!(!state.buffered_aba.contains_key(&direct));
     }
     for missing in [4, 5, 6] {
@@ -933,16 +936,16 @@ async fn proposer_jump_preserves_old_aba_and_classifies_only_skipped_leaders() {
             state.aba_instances.contains_key(&missing),
             "Start the skipped instance even with no known leader header"
         );
+        assert!(
+            !state.aba_inputs.contains(&missing),
+            "ProposerJump must not close ABA inputs without a formal DAG quorum at r+2"
+        );
     }
     assert_eq!(state.aba_started_at[&1], old_start);
     assert_eq!(state.aba_started_at[&4], skipped_active_start);
     assert!(
         !state.aba_instances.contains_key(&7),
         "The destination is outside the skipped interval"
-    );
-    assert!(
-        !state.aba_inputs.contains(&5) && !state.aba_inputs.contains(&6),
-        "Start is distinct from the r+3 input deadline"
     );
     let started = state.aba_started_at.clone();
     consensus.on_proposer_jump(1, 7, &mut state).await;
@@ -954,7 +957,8 @@ async fn proposer_jump_preserves_old_aba_and_classifies_only_skipped_leaders() {
     consensus.input_zero_at_round_end(8, &mut state).await;
     assert_eq!(state.aba_started_at, started);
     assert!(!state.buffered_aba.contains_key(&2));
-    assert!(!state.aba_inputs.contains(&2) && !state.aba_inputs.contains(&3));
+    assert!(state.aba_inputs.contains(&2) && state.aba_inputs.contains(&3));
+    assert!(!state.aba_inputs.contains(&4));
 }
 
 #[test]
@@ -1282,20 +1286,31 @@ async fn aba_close_uses_the_r_plus_three_snapshot_once() {
         );
         let (_, supporter) =
             mock_certificate(keys()[2].0, 3, [middle_id].iter().cloned().collect());
+        let (_, neutral_a) = mock_certificate(keys()[0].0, 3, BTreeSet::new());
+        let (_, neutral_b) = mock_certificate(keys()[1].0, 3, BTreeSet::new());
+        let (_, neutral_c) = mock_certificate(keys()[2].0, 3, BTreeSet::new());
         state.observe(leader);
         state.promote_to_dag(middle.clone());
         state.observe(middle);
         state.observe(supporter.clone());
         state.observe(second_supporter.clone());
         if accepted_before_close {
+            state.promote_to_dag(neutral_a.clone());
             state.promote_to_dag(supporter.clone());
             state.promote_to_dag(second_supporter.clone());
+        } else {
+            // A formal 2f+1 quorum in round 3 without f+1 virtual paths closes to 0.
+            state.promote_to_dag(neutral_a.clone());
+            state.promote_to_dag(neutral_b.clone());
+            state.promote_to_dag(neutral_c.clone());
         }
         consensus.input_zero_at_round_end(3, &mut state).await;
         assert!(state.aba_outbox.is_empty());
         consensus.input_zero_at_round_end(4, &mut state).await;
-        state.promote_to_dag(supporter);
-        state.promote_to_dag(second_supporter);
+        if accepted_before_close {
+            state.promote_to_dag(supporter);
+            state.promote_to_dag(second_supporter);
+        }
         consensus.process_dirty_aba_instances(&mut state).await;
         consensus.input_zero_at_round_end(4, &mut state).await;
         assert_eq!(state.aba_outbox.len(), 1);
@@ -1637,10 +1652,131 @@ async fn commit_rule_two_condition_three_forces_leader_grade_two() {
     assert!(state.aba_inputs.contains(&1));
     assert!(state.direct_commit_ready.contains(&1));
     assert!(state.committed_leaders.contains(&1));
+}
+
+#[tokio::test]
+#[should_panic(expected = "Safety violation: ABA decided 0 for directly commit-ready leader round 1")]
+async fn aba_zero_after_direct_commit_panics_on_safety_violation() {
+    let committee = mock_committee();
+    let (tx_primary, _rx_primary) = channel(100);
+    let (tx_output, _rx_output) = channel(100);
+    let mut consensus = Consensus {
+        name: keys()[0].0,
+        committee: committee.clone(),
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+        genesis: Certificate::genesis(&committee),
+    };
+    let mut state = State::new(Certificate::genesis(&committee));
+    state.direct_commit_ready.insert(1);
     consensus
         .apply_aba_decision(1, BinaryValue::Zero, &mut state)
         .await;
-    assert!(!state.skipped_leaders.contains(&1));
+}
+
+#[tokio::test]
+async fn proposer_jump_does_not_input_zero_before_dag_admission() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (tx_primary, _rx_primary) = channel(100);
+    let mut consensus = Consensus {
+        name: authors[0],
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(channel(1).0),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    let (leader_id, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    let (middle_id, middle) =
+        mock_certificate(authors[1], 2, [leader_id.clone()].iter().cloned().collect());
+    let (_, support_a) = mock_certificate(authors[0], 3, [middle_id.clone()].iter().cloned().collect());
+    let (_, support_b) = mock_certificate(authors[1], 3, BTreeSet::new());
+    let (_, support_c) = mock_certificate(authors[2], 3, BTreeSet::new());
+
+    state.observe(leader.clone());
+    state.observe(middle.clone());
+    state.observe(support_a.clone());
+
+    // Jump to round 4 before round-3 blocks enter formal state.dag[3].
+    consensus.on_proposer_jump(1, 4, &mut state).await;
+    assert!(!state.aba_inputs.contains(&1));
+
+    // Once a formal 2f+1 quorum enters state.dag[3] (including strong path to leader),
+    // closing ABA_1 inputs 1 with StrongLock rather than 0.
+    state.promote_to_dag(leader);
+    state.promote_to_dag(middle);
+    state.promote_to_dag(support_a);
+    state.promote_to_dag(support_b);
+    state.promote_to_dag(support_c);
+    consensus.input_zero_at_round_end(4, &mut state).await;
+    assert!(state.aba_inputs.contains(&1));
+    assert!(state.aba_outbox.iter().any(|m| {
+        m.instance == 1
+            && matches!(
+                m.kind,
+                AbaMessageKind::Locked(AbaPhase::BVal, ref lock)
+                    if lock.leader == leader_id
+            )
+    }));
+}
+
+#[tokio::test]
+async fn aba_close_defers_zero_when_virtual_leader_target_is_unobserved() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (tx_primary, _rx_primary) = channel(100);
+    let mut consensus = Consensus {
+        name: authors[0],
+        genesis: Certificate::genesis(&committee),
+        committee,
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(channel(1).0),
+    };
+    let mut state = State::new(consensus.genesis.clone());
+    let (leader_id, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    let (_, mut middle) = mock_certificate(authors[1], 2, BTreeSet::new());
+    middle.header.virtual_edges.insert(leader_id.clone());
+    let middle_id = middle.digest();
+    let (_, support_a) = mock_certificate(authors[0], 3, [middle_id.clone()].iter().cloned().collect());
+    let (_, support_b) = mock_certificate(authors[2], 3, [middle_id.clone()].iter().cloned().collect());
+    let (_, neutral_c) = mock_certificate(authors[3], 3, BTreeSet::new());
+
+    // Leader header has NOT been sent as Observed to Consensus yet, while
+    // primary recorded middle's virtual_leader_targets and round 3 entered DAG.
+    state.record_virtual_leader_targets(middle_id.clone(), vec![leader_id.clone()]);
+    state.promote_to_dag(middle);
+    state.promote_to_dag(support_a);
+    state.promote_to_dag(support_b);
+    state.promote_to_dag(neutral_c);
+
+    consensus.input_zero_at_round_end(4, &mut state).await;
+    assert!(
+        !state.aba_inputs.contains(&1),
+        "Must not input 0 while f+1 accepted round-(r+2) vertices have virtual paths to an unobserved leader"
+    );
+    assert!(state.admission.requests.contains_key(&leader_id));
+
+    // Once the missing leader header arrives, closing inputs 1 with VirtualLock.
+    state.observe(leader);
+    consensus.input_zero_at_round_end(4, &mut state).await;
+    assert!(state.aba_inputs.contains(&1));
+    assert!(state.aba_outbox.iter().any(|m| {
+        m.instance == 1
+            && matches!(
+                m.kind,
+                AbaMessageKind::Locked(AbaPhase::BVal, ref lock)
+                    if lock.leader == leader_id && lock.rule == LockRule::VirtualLock
+            )
+    }));
 }
 
 #[tokio::test]
@@ -1714,17 +1850,11 @@ async fn leader_prefix_mirror_cannot_observe_or_skip_and_releases_matching_prefi
             .await
             .unwrap();
     }
-    // A completed r+3 input provides a processing fence for the prior evidence.
-    ingress
-        .send(ConsensusMessage::RoundAdvanced(4))
+    // Wait briefly to confirm mirror-only registration plus unaccepted round-2
+    // observations neither commit the leader nor emit premature ABA output.
+    assert!(time::timeout(Duration::from_millis(50), output.recv())
         .await
-        .unwrap();
-    loop {
-        if let ConsensusCommand::AbaBroadcast(_) = commands.recv().await.unwrap() {
-            break;
-        }
-    }
-    assert!(output.try_recv().is_err());
+        .is_err());
     ingress
         .send(ConsensusMessage::GradeTwo(leader.clone()))
         .await

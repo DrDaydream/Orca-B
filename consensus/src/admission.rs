@@ -9,7 +9,7 @@ pub(super) struct Admission {
     pub(super) parents: HashMap<Digest, HashSet<Digest>>,
     // Only virtual edges authenticated as pointing to the preceding round's
     // designated leader are reported by primary.
-    virtual_leader_targets: HashMap<Digest, Vec<Digest>>,
+    pub(super) virtual_leader_targets: HashMap<Digest, Vec<Digest>>,
     // Preserve first observation of a leader across GC until formal admission
     // supplies the permanent record in positions.
     observed_leaders: HashSet<Digest>,
