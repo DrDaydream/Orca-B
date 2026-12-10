@@ -306,7 +306,7 @@ impl Primary {
             committee.authorities.keys().copied(),
         ));
         // Keep incoming proposal processing separate from signed control votes.
-        let (tx_remote_proposals, rx_remote_proposals) = channel(32);
+        let (tx_remote_proposals, rx_remote_proposals) = channel(CHANNEL_CAPACITY);
         let (tx_stored_proposals, rx_stored_proposals) = channel(CHANNEL_CAPACITY);
         let tx_stored_proposals = CoreHeaderSender::new(
             tx_stored_proposals,
