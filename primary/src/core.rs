@@ -127,6 +127,7 @@ pub struct Core {
     last_ready: HashMap<Round, HashSet<PublicKey>>,
     local_votes: HashMap<Digest, SavedVotes>,
     deferred_vote_blocks: usize,
+    payload_pending: HashMap<Digest, Round>,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
@@ -211,6 +212,7 @@ impl Core {
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
+                payload_pending: HashMap::new(),
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
@@ -246,7 +248,7 @@ impl Core {
             );
             header.verify(&self.committee)?;
             return self
-                .process_stored_proposal(StoredProposalHeader::Metadata(header))
+                .process_stored_proposal(StoredProposalHeader::Metadata(header, false))
                 .await;
         }
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
@@ -265,8 +267,10 @@ impl Core {
     }
 
     async fn process_stored_proposal(&mut self, stored: StoredProposalHeader) -> DagResult<()> {
-        let (header, stored, block_digest) = stored.enter_core();
+        let (header, stored, awaiting_payload, block_digest) = stored.enter_core();
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
+            self.payload_pending.remove(&block_digest);
+            self.missing_proposals.remove(&block_digest);
             self.synchronizer.edges.finish_recovery(&block_digest);
             return Ok(());
         }
@@ -279,14 +283,26 @@ impl Core {
             return Ok(());
         }
         if stored {
+            self.payload_pending.remove(&block_digest);
             self.missing_proposals.remove(&block_digest);
         }
         if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
             pending.stored |= stored;
+            if !pending.stored && awaiting_payload && header.round >= self.gc_round {
+                self.missing_proposals.remove(&block_digest);
+                self.payload_pending.insert(block_digest, header.round);
+            }
             return Ok(());
         }
-        self.admit_header(block_digest, PendingHeader { header, stored })
-            .await
+        let round = header.round;
+        let track_pending = !stored && awaiting_payload && round >= self.gc_round;
+        self.admit_header(block_digest.clone(), PendingHeader { header, stored })
+            .await?;
+        if track_pending {
+            self.missing_proposals.remove(&block_digest);
+            self.payload_pending.insert(block_digest, round);
+        }
+        Ok(())
     }
 
     // A digest authenticates the target's identity and round. Consult persisted
@@ -378,9 +394,12 @@ impl Core {
         }
         for id in children {
             if let Some(header) = self.pending_headers.remove(&id) {
-                match self.admit_header(id, header).await {
+                match self.admit_header(id.clone(), header).await {
                     Err(error @ DagError::StoreError(_)) => return Err(error),
-                    Err(error) => warn!("Ignoring invalid repaired proposal: {}", error),
+                    Err(error) => {
+                        self.payload_pending.remove(&id);
+                        warn!("Ignoring invalid repaired proposal: {}", error);
+                    }
                     Ok(()) => {}
                 }
             }
@@ -443,7 +462,7 @@ impl Core {
             None => return Ok(()),
         };
         if let Some(parent) = parent {
-            self.process_stored_proposal(StoredProposalHeader::Metadata(parent))
+            self.process_stored_proposal(StoredProposalHeader::Metadata(parent, false))
                 .await?;
         } else if !self.pending_headers.contains_key(&digest) {
             self.request_proposals(vec![digest], round, peer);
@@ -591,6 +610,8 @@ impl Core {
         for block in &blocks {
             let header = &block.header;
             let digest = block.digest();
+            self.payload_pending.remove(&digest);
+            self.missing_proposals.remove(&digest);
             self.synchronizer.edges.finish_recovery(&digest);
             // Usually Core already observed this header. The store fallback
             // also covers a stored result still waiting for Core registration.
@@ -778,10 +799,11 @@ impl Core {
                 return Ok(());
             }
             pending.push(vote.clone());
-            if self
-                .pending_headers
-                .get(&digest)
-                .map_or(false, |entry| entry.stored)
+            if self.payload_pending.contains_key(&digest)
+                || self
+                    .pending_headers
+                    .get(&digest)
+                    .map_or(false, |entry| entry.stored)
             {
                 return Ok(());
             }
@@ -1470,6 +1492,8 @@ impl Core {
         self.completed.retain(|id| headers.contains_key(id));
         self.votes_aggregators
             .retain(|id, _| headers.contains_key(id));
+        self.payload_pending
+            .retain(|_, round| *round >= gc_round);
         self.missing_proposals
             .retain(|_, (round, _)| *round >= gc_round);
         self.local_votes
