@@ -19,6 +19,9 @@ pub struct QuorumWaiterMessage {
     pub handlers: Vec<(PublicKey, CancelHandler)>,
 }
 
+/// Maximum number of batches concurrently awaiting quorum acknowledgements.
+const MAX_IN_FLIGHT_QUORUMS: usize = 64;
+
 /// The QuorumWaiter waits for 2f authorities to acknowledge reception of a batch.
 pub struct QuorumWaiter {
     /// The committee information.
@@ -57,30 +60,63 @@ impl QuorumWaiter {
         deliver
     }
 
+    async fn wait_for_batch(
+        committee: Committee,
+        mut total_stake: Stake,
+        QuorumWaiterMessage { batch, handlers }: QuorumWaiterMessage,
+    ) -> Option<SerializedBatchMessage> {
+        let quorum = committee.quorum_threshold();
+        if total_stake >= quorum {
+            return Some(batch);
+        }
+        let mut wait_for_quorum: FuturesUnordered<_> = handlers
+            .into_iter()
+            .map(|(name, handler)| {
+                let stake = committee.stake(&name);
+                Self::waiter(handler, stake)
+            })
+            .collect();
+
+        // Wait for the first 2f nodes to send back an Ack. Then we consider the batch
+        // delivered and we send its digest to the primary (that will include it into
+        // the dag). This should reduce the amount of synching.
+        while let Some(stake) = wait_for_quorum.next().await {
+            total_stake += stake;
+            if total_stake >= quorum {
+                return Some(batch);
+            }
+        }
+        None
+    }
+
     /// Main loop.
     async fn run(&mut self) {
-        while let Some(QuorumWaiterMessage { batch, handlers }) = self.rx_message.recv().await {
-            let mut wait_for_quorum: FuturesUnordered<_> = handlers
-                .into_iter()
-                .map(|(name, handler)| {
-                    let stake = self.committee.stake(&name);
-                    Self::waiter(handler, stake)
-                })
-                .collect();
-
-            // Wait for the first 2f nodes to send back an Ack. Then we consider the batch
-            // delivered and we send its digest to the primary (that will include it into
-            // the dag). This should reduce the amount of synching.
-            let mut total_stake = self.stake;
-            while let Some(stake) = wait_for_quorum.next().await {
-                total_stake += stake;
-                if total_stake >= self.committee.quorum_threshold() {
-                    self.tx_batch
-                        .send(batch)
-                        .await
-                        .expect("Failed to deliver batch");
-                    break;
+        let mut in_flight = FuturesUnordered::new();
+        let mut open = true;
+        loop {
+            tokio::select! {
+                biased;
+                Some(ready) = in_flight.next(), if !in_flight.is_empty() => {
+                    if let Some(batch) = ready {
+                        self.tx_batch
+                            .send(batch)
+                            .await
+                            .expect("Failed to deliver batch");
+                    }
                 }
+                message = self.rx_message.recv(), if open && in_flight.len() < MAX_IN_FLIGHT_QUORUMS => {
+                    match message {
+                        Some(message) => {
+                            in_flight.push(Self::wait_for_batch(
+                                self.committee.clone(),
+                                self.stake,
+                                message,
+                            ));
+                        }
+                        None => open = false,
+                    }
+                }
+                else => break,
             }
         }
     }

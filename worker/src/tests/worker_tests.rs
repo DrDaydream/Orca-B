@@ -48,6 +48,14 @@ fn peer_decoder_accepts_bullshark_frames_and_rejects_truncation() {
             assert!(bincode::deserialize::<ReceivedWorkerMessage>(&frame[..len]).is_err());
         }
     }
+    assert!(validate_batch_frame(&batch_frame));
+    assert!(!validate_batch_frame(&request_frame));
+    for len in 0..batch_frame.len() {
+        assert!(!validate_batch_frame(&batch_frame[..len]));
+    }
+    let mut with_trailing = batch_frame.to_vec();
+    with_trailing.push(0);
+    assert!(!validate_batch_frame(&with_trailing));
 }
 
 #[tokio::test]

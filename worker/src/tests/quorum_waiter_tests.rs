@@ -52,3 +52,70 @@ async fn wait_for_quorum() {
     // Ensure the other listeners correctly received the batch.
     assert!(try_join_all(listener_handles).await.is_ok());
 }
+
+#[tokio::test]
+async fn fast_batch_bypasses_slow_in_flight_batch() {
+    use tokio::sync::oneshot;
+    use tokio::time::{timeout, Duration};
+
+    let (tx_message, rx_message) = channel(4);
+    let (tx_batch, mut rx_batch) = channel(4);
+    let (myself, _) = keys().pop().unwrap();
+    let committee = committee_with_base_port(7_100);
+    let peers: Vec<_> = committee
+        .others_workers(&myself, /* id */ &0)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+
+    QuorumWaiter::spawn(committee, /* stake */ 1, rx_message, tx_batch);
+
+    // First batch stalls waiting on peer ACKs.
+    let mut slow_senders = Vec::new();
+    let mut slow_handlers = Vec::new();
+    for peer in &peers {
+        let (tx, rx) = oneshot::channel();
+        slow_senders.push(tx);
+        slow_handlers.push((*peer, rx));
+    }
+    let slow_batch = vec![1u8; 16];
+    tx_message
+        .send(QuorumWaiterMessage {
+            batch: slow_batch.clone(),
+            handlers: slow_handlers,
+        })
+        .await
+        .unwrap();
+
+    // Second batch gets immediate ACKs and must not block behind the first batch.
+    let mut fast_handlers = Vec::new();
+    for peer in &peers {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Bytes::from("Ack"));
+        fast_handlers.push((*peer, rx));
+    }
+    let fast_batch = vec![2u8; 16];
+    tx_message
+        .send(QuorumWaiterMessage {
+            batch: fast_batch.clone(),
+            handlers: fast_handlers,
+        })
+        .await
+        .unwrap();
+
+    let first_out = timeout(Duration::from_secs(5), rx_batch.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_out, fast_batch);
+
+    // Resolving quorum ACKs for the first batch delivers it next.
+    for tx in slow_senders {
+        let _ = tx.send(Bytes::from("Ack"));
+    }
+    let second_out = timeout(Duration::from_secs(5), rx_batch.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_out, slow_batch);
+}
