@@ -77,7 +77,6 @@ impl Harness {
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
-                payload_pending: HashMap::new(),
                 missing_proposals: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
@@ -115,7 +114,7 @@ impl Harness {
     async fn supply_metadata(&mut self, header: &Header) {
         header.verify(&self.core.committee).unwrap();
         self.core
-            .process_stored_proposal(StoredProposalHeader::Metadata(header.clone(), false))
+            .process_stored_proposal(StoredProposalHeader::Metadata(header.clone()))
             .await
             .unwrap();
     }
@@ -2459,133 +2458,4 @@ async fn missing_worker_batches_are_repaired_before_echo_without_blocking_other_
     .await
     .unwrap();
     run.abort();
-}
-
-#[tokio::test]
-async fn awaiting_payload_deduplicates_remote_headers_and_suppresses_proposal_repair_until_stored()
-{
-    use crate::header_waiter::WaiterMessage;
-    use crate::proposal_processor::spawn_proposal_processors;
-    use tokio::time::{timeout, Duration};
-
-    let mut h = Harness::new("awaiting_payload_dedup", 1);
-    let mut p = proposal();
-    let (author, secret) = keys().remove(0);
-    p.header.author = author;
-    let batch_digest = Digest([55; 32]);
-    p.header.payload.insert(batch_digest.clone(), 0);
-    p.header.id = p.header.digest();
-    p.header.signature = Signature::new(&p.header.id, &secret);
-    let digest = p.block().digest();
-
-    let (tx_remote, rx_remote) = channel(8);
-    let (tx_stored, mut rx_stored) = channel(8);
-    let (tx_sync, mut rx_sync) = channel(8);
-    let sync = Synchronizer::new(h.core.name, h.core.store.clone(), tx_sync);
-    sync.edges.seed_genesis(&h.core.committee);
-    spawn_proposal_processors(
-        h.core.name,
-        h.core.committee.as_ref().clone(),
-        h.core.store.clone(),
-        h.core.consensus_round.clone(),
-        50,
-        rx_remote,
-        sync,
-        channel(1).1,
-        CoreHeaderSender::new(tx_stored, None),
-        h.core.in_flight.clone(),
-    );
-
-    tx_remote
-        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
-        .await
-        .unwrap();
-    match timeout(Duration::from_secs(5), rx_sync.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        WaiterMessage::SyncBatches(missing, header) => {
-            assert_eq!(header.id, p.header.id);
-            assert_eq!(missing.get(&batch_digest), Some(&0));
-        }
-        other => panic!("Unexpected waiter message: {:?}", other),
-    }
-    let first_arrival = timeout(Duration::from_secs(5), rx_stored.recv())
-        .await
-        .unwrap()
-        .unwrap();
-
-    // A vote arriving before the header starts missing_proposals tracking.
-    let mut vote_iter = votes(&p.header, GrbcPhase::Echo)
-        .into_iter()
-        .filter(|v| v.author != h.core.name);
-    let vote1 = vote_iter.next().unwrap();
-    let vote2 = vote_iter.next().unwrap();
-    h.core.process_grbc_vote(vote1).await.unwrap();
-    assert!(h.core.missing_proposals.contains_key(&digest));
-    h.core.cancel_handlers.clear();
-
-    // Delivering the awaiting-payload metadata header clears missing_proposals
-    // and marks payload_pending so later votes/retries do not request proposals.
-    h.core.process_stored_proposal(first_arrival).await.unwrap();
-    assert!(h.core.payload_pending.contains_key(&digest));
-    assert!(!h.core.missing_proposals.contains_key(&digest));
-
-    // Duplicate remote deliveries of the same awaiting-payload header must be
-    // dropped before scheduling extra SyncBatches or Core deliveries.
-    let ready = crate::common::headers()
-        .into_iter()
-        .find(|hdr| hdr.author != h.core.name && hdr.id != p.header.id)
-        .unwrap();
-    tx_remote
-        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
-        .await
-        .unwrap();
-    tx_remote
-        .send((p.header.clone(), h.core.in_flight.track(&p.header)))
-        .await
-        .unwrap();
-    tx_remote
-        .send((ready.clone(), h.core.in_flight.track(&ready)))
-        .await
-        .unwrap();
-    drop(tx_remote);
-
-    let next_arrival = timeout(Duration::from_secs(5), rx_stored.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let (next_hdr, _, _, _) = next_arrival.enter_core();
-    assert_eq!(next_hdr.id, ready.id);
-    assert!(timeout(Duration::from_secs(5), rx_stored.recv())
-        .await
-        .unwrap()
-        .is_none());
-    assert!(rx_sync.try_recv().is_err());
-
-    // Subsequent votes and repair ticks must stay suppressed while batches sync.
-    h.core.process_grbc_vote(vote2).await.unwrap();
-    h.core.retry_missing_proposals().await;
-    assert!(h.core.missing_proposals.is_empty());
-    assert!(h.core.cancel_handlers.is_empty());
-    assert_eq!(h.core.pending_votes[&p.header.id].len(), 2);
-
-    // Completing batch repair clears payload_pending and replays buffered votes.
-    h.core
-        .store
-        .write(worker_batch_key(&batch_digest, 0), Vec::new())
-        .await;
-    let stored = StoredProposalHeader::store(&mut h.core.store, p.header.clone(), None)
-        .await
-        .unwrap();
-    h.core.process_stored_proposal(stored).await.unwrap();
-    assert!(!h.core.payload_pending.contains_key(&digest));
-    assert!(h.core.missing_proposals.is_empty());
-    assert!(h.core.pending_votes.is_empty());
-    assert!(h.core.proposal_headers.contains_key(&p.header.id));
-    assert!(h
-        .outgoing()
-        .iter()
-        .any(|v| v.id == p.header.id && v.phase == GrbcPhase::Echo));
 }
