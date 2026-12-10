@@ -67,34 +67,6 @@ impl Store {
         )
     }
 
-    /// Worker batch store writes large (~500 KB) incompressible payloads.
-    /// Integrated BlobDB avoids LSM compaction write amplification on blobs,
-    /// and disabling WAL halves immediate disk bandwidth on EBS volumes.
-    pub fn new_worker(path: &str) -> StoreResult<Self> {
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        options.set_max_background_jobs(8);
-        options.set_write_buffer_size(256 * 1024 * 1024);
-        options.set_max_write_buffer_number(6);
-        options.set_min_write_buffer_number_to_merge(2);
-        options.set_level_zero_file_num_compaction_trigger(12);
-        options.set_level_zero_slowdown_writes_trigger(64);
-        options.set_level_zero_stop_writes_trigger(128);
-        options.set_max_bytes_for_level_base(1024 * 1024 * 1024);
-        options.set_compression_type(rocksdb::DBCompressionType::None);
-        options.set_enable_blob_files(true);
-        options.set_min_blob_size(4096);
-        options.set_blob_file_size(256 * 1024 * 1024);
-        options.set_blob_compression_type(rocksdb::DBCompressionType::None);
-        let mut write_opts = rocksdb::WriteOptions::default();
-        write_opts.disable_wal(true);
-        Self::spawn(
-            rocksdb::DB::open(&options, path)?,
-            write_opts,
-            WORKER_STORE_CHANNEL_CAPACITY,
-        )
-    }
-
     fn spawn(
         db: rocksdb::DB,
         write_opts: rocksdb::WriteOptions,

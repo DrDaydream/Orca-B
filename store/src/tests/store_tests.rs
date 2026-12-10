@@ -148,18 +148,11 @@ async fn restores_only_legacy_worker_receipts_before_primary_startup() {
 }
 
 #[tokio::test]
-async fn primary_and_worker_stores_round_trip_values() {
+async fn primary_store_round_trips_values() {
     let primary_path = format!(".db_test_primary_store_{}", std::process::id());
-    let worker_path = format!(".db_test_worker_store_{}", std::process::id());
     let _ = fs::remove_dir_all(&primary_path);
-    let _ = fs::remove_dir_all(&worker_path);
 
     let mut primary = Store::new_primary(&primary_path).unwrap();
     primary.write(vec![1, 2], vec![3, 4]).await;
     assert_eq!(primary.read(vec![1, 2]).await.unwrap(), Some(vec![3, 4]));
-
-    let mut worker = Store::new_worker(&worker_path).unwrap();
-    let large_batch = vec![0xABu8; 512 * 1024];
-    worker.write(vec![9; 32], large_batch.clone()).await;
-    assert_eq!(worker.read(vec![9; 32]).await.unwrap(), Some(large_batch));
 }
