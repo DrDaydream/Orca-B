@@ -3,7 +3,7 @@ use super::*;
 use std::fs;
 
 #[test]
-fn store_processes_writes_on_the_async_runtime() {
+fn store_processes_writes_on_blocking_worker() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -20,7 +20,7 @@ fn store_processes_writes_on_the_async_runtime() {
         store.write(vec![4], vec![9]).await;
         assert_eq!(store.read(vec![4]).await.unwrap(), Some(vec![9]));
     });
-    assert!(!started_thread.load(Ordering::SeqCst));
+    assert!(started_thread.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -145,4 +145,21 @@ async fn restores_only_legacy_worker_receipts_before_primary_startup() {
     assert_eq!(store.read(key).await.unwrap(), Some(Vec::new()));
     let other_worker = [digest.as_ref(), &3u32.to_le_bytes()].concat();
     assert_eq!(store.read(other_worker).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn primary_and_worker_stores_round_trip_values() {
+    let primary_path = format!(".db_test_primary_store_{}", std::process::id());
+    let worker_path = format!(".db_test_worker_store_{}", std::process::id());
+    let _ = fs::remove_dir_all(&primary_path);
+    let _ = fs::remove_dir_all(&worker_path);
+
+    let mut primary = Store::new_primary(&primary_path).unwrap();
+    primary.write(vec![1, 2], vec![3, 4]).await;
+    assert_eq!(primary.read(vec![1, 2]).await.unwrap(), Some(vec![3, 4]));
+
+    let mut worker = Store::new_worker(&worker_path).unwrap();
+    let large_batch = vec![0xABu8; 512 * 1024];
+    worker.write(vec![9; 32], large_batch.clone()).await;
+    assert_eq!(worker.read(vec![9; 32]).await.unwrap(), Some(large_batch));
 }

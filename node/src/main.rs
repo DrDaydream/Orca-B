@@ -88,7 +88,12 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     };
 
     // Make the data store.
-    let mut store = Store::new(store_path).context("Failed to create a store")?;
+    let mut store = match matches.subcommand() {
+        ("primary", _) => Store::new_primary(store_path),
+        ("worker", _) => Store::new_worker(store_path),
+        _ => Store::new(store_path),
+    }
+    .context("Failed to create a store")?;
 
     // Channels the sequence of certificates.
     let (tx_output, rx_output) = channel(CHANNEL_CAPACITY);

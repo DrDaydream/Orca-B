@@ -30,6 +30,8 @@ pub struct Store {
     channel: Sender<StoreCommand>,
 }
 
+const STORE_CHANNEL_CAPACITY: usize = 10_000;
+
 impl Store {
     /// Test-only actor injection for controlling storage acknowledgements.
     #[cfg(feature = "test-utils")]
@@ -39,12 +41,59 @@ impl Store {
 
     pub fn new(path: &str) -> StoreResult<Self> {
         let db = rocksdb::DB::open_default(path)?;
+        Self::spawn(db, rocksdb::WriteOptions::default())
+    }
+
+    /// Primary store keeps WAL enabled while absorbing flush bursts without
+    /// stalling protocol progress or blocking Tokio async worker threads.
+    pub fn new_primary(path: &str) -> StoreResult<Self> {
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.set_max_background_jobs(4);
+        options.set_write_buffer_size(128 * 1024 * 1024);
+        options.set_max_write_buffer_number(4);
+        options.set_level_zero_slowdown_writes_trigger(64);
+        options.set_level_zero_stop_writes_trigger(128);
+        options.set_compression_type(rocksdb::DBCompressionType::None);
+        Self::spawn(
+            rocksdb::DB::open(&options, path)?,
+            rocksdb::WriteOptions::default(),
+        )
+    }
+
+    /// Worker batch store writes large (~500 KB) incompressible payloads.
+    /// Integrated BlobDB avoids LSM compaction write amplification on blobs,
+    /// and disabling WAL halves immediate disk bandwidth on EBS volumes.
+    pub fn new_worker(path: &str) -> StoreResult<Self> {
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.set_max_background_jobs(8);
+        options.set_write_buffer_size(256 * 1024 * 1024);
+        options.set_max_write_buffer_number(6);
+        options.set_min_write_buffer_number_to_merge(2);
+        options.set_level_zero_file_num_compaction_trigger(12);
+        options.set_level_zero_slowdown_writes_trigger(64);
+        options.set_level_zero_stop_writes_trigger(128);
+        options.set_max_bytes_for_level_base(1024 * 1024 * 1024);
+        options.set_compression_type(rocksdb::DBCompressionType::None);
+        options.set_enable_blob_files(true);
+        options.set_min_blob_size(4096);
+        options.set_blob_file_size(256 * 1024 * 1024);
+        options.set_blob_compression_type(rocksdb::DBCompressionType::None);
+        let mut write_opts = rocksdb::WriteOptions::default();
+        write_opts.disable_wal(true);
+        Self::spawn(rocksdb::DB::open(&options, path)?, write_opts)
+    }
+
+    fn spawn(db: rocksdb::DB, write_opts: rocksdb::WriteOptions) -> StoreResult<Self> {
         let mut obligations = ReadWaiters::new();
-        let (tx, mut rx) = channel(100);
-        tokio::spawn(async move {
+        let (tx, mut rx) = channel(STORE_CHANNEL_CAPACITY);
+        // RocksDB reads, writes, and compactions may block. Keep FIFO ordering
+        // on a dedicated blocking worker without stalling Tokio reactor tasks.
+        tokio::task::spawn_blocking(move || {
             // HeaderWaiter cancels incomplete reads during GC, including keys that may never arrive.
             let mut next_prune = Instant::now() + Duration::from_secs(1);
-            while let Some(command) = rx.recv().await {
+            while let Some(command) = rx.blocking_recv() {
                 if !obligations.is_empty() && Instant::now() >= next_prune {
                     obligations.retain(|_, waiters| {
                         waiters.retain(|waiter| !waiter.is_closed());
@@ -54,10 +103,10 @@ impl Store {
                 }
                 match command {
                     StoreCommand::Write(key, value) => {
-                        Self::put(&db, &mut obligations, key, value);
+                        Self::put_with_options(&db, &mut obligations, key, value, &write_opts);
                     }
                     StoreCommand::WriteBatch(entries) => {
-                        Self::put_batch(&db, &mut obligations, entries);
+                        Self::put_batch(&db, &mut obligations, entries, &write_opts);
                     }
                     StoreCommand::WriteBatchIfAbsent(entries, sender) => {
                         // This actor owns every write, so the existence check and
@@ -73,7 +122,7 @@ impl Store {
                                 }
                             }
                             if !inserted.is_empty() {
-                                db.write(batch)?;
+                                db.write_opt(batch, &write_opts)?;
                             }
                             Ok(inserted)
                         })();
@@ -121,7 +170,12 @@ impl Store {
         Ok(Self { channel: tx })
     }
 
-    fn put_batch(db: &rocksdb::DB, obligations: &mut ReadWaiters, entries: Vec<(Key, Value)>) {
+    fn put_batch(
+        db: &rocksdb::DB,
+        obligations: &mut ReadWaiters,
+        entries: Vec<(Key, Value)>,
+        write_opts: &rocksdb::WriteOptions,
+    ) {
         if entries.is_empty() {
             return;
         }
@@ -129,7 +183,7 @@ impl Store {
         for (key, value) in &entries {
             batch.put(key, value);
         }
-        if let Err(error) = db.write(batch) {
+        if let Err(error) = db.write_opt(batch, write_opts) {
             log::error!(
                 "RocksDB batch write failed in {}: {}",
                 db.path().display(),
@@ -145,8 +199,19 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     fn put(db: &rocksdb::DB, obligations: &mut ReadWaiters, key: Key, value: Value) {
-        if let Err(error) = db.put(&key, &value) {
+        Self::put_with_options(db, obligations, key, value, &rocksdb::WriteOptions::default());
+    }
+
+    fn put_with_options(
+        db: &rocksdb::DB,
+        obligations: &mut ReadWaiters,
+        key: Key,
+        value: Value,
+        write_opts: &rocksdb::WriteOptions,
+    ) {
+        if let Err(error) = db.put_opt(&key, &value, write_opts) {
             log::error!(
                 "RocksDB write failed in {} for key {:?}: {}",
                 db.path().display(),
@@ -172,8 +237,9 @@ impl Store {
             return Ok(());
         }
         let mut batch = rocksdb::WriteBatch::default();
-        let mut records = db.iterator(IteratorMode::From(PREFIX, Direction::Forward));
-        for (key, value) in records.by_ref() {
+        let records = db.iterator(IteratorMode::From(PREFIX, Direction::Forward));
+        for item in records {
+            let (key, value) = item?;
             if !key.starts_with(PREFIX) {
                 break;
             }
@@ -186,7 +252,6 @@ impl Store {
                 }
             }
         }
-        records.status()?;
         batch.put(DONE, &[]);
         db.write(batch)
     }
