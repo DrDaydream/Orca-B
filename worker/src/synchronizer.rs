@@ -1,5 +1,5 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::worker::{Round, WorkerMessage};
+use crate::worker::{Round, SerializedBatchDigestMessage, WorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
 use crypto::{Digest, PublicKey};
@@ -7,7 +7,7 @@ use futures::stream::futures_unordered::FuturesUnordered;
 use futures::stream::StreamExt as _;
 use log::{debug, error};
 use network::SimpleSender;
-use primary::PrimaryWorkerMessage;
+use primary::{PrimaryWorkerMessage, WorkerPrimaryMessage};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::{Store, StoreError};
@@ -40,6 +40,8 @@ pub struct Synchronizer {
     sync_retry_nodes: usize,
     /// Input channel to receive the commands from the primary.
     rx_message: Receiver<PrimaryWorkerMessage>,
+    /// Output channel to re-deliver batch availability receipts to the primary.
+    tx_primary: Sender<SerializedBatchDigestMessage>,
     /// A network sender to send requests to the other workers.
     network: SimpleSender,
     /// Loosely keep track of the primary's round number (only used for cleanup).
@@ -61,6 +63,7 @@ impl Synchronizer {
         sync_retry_delay: u64,
         sync_retry_nodes: usize,
         rx_message: Receiver<PrimaryWorkerMessage>,
+        tx_primary: Sender<SerializedBatchDigestMessage>,
     ) {
         tokio::spawn(async move {
             Self {
@@ -72,6 +75,7 @@ impl Synchronizer {
                 sync_retry_delay,
                 sync_retry_nodes,
                 rx_message,
+                tx_primary,
                 network: SimpleSender::new(),
                 round: Round::default(),
                 pending: HashMap::new(),
@@ -128,7 +132,14 @@ impl Synchronizer {
                                     debug!("Requesting sync for batch {}", digest);
                                 },
                                 Ok(Some(_)) => {
-                                    // The batch arrived in the meantime: no need to request it.
+                                    // The batch is already in the worker store. Re-deliver its
+                                    // receipt to the primary in case an earlier best-effort
+                                    // notification was dropped or raced with header arrival.
+                                    let message = WorkerPrimaryMessage::OthersBatch(digest, self.id);
+                                    let serialized = bincode::serialize(&message)
+                                        .expect("Failed to serialize our own worker-primary message");
+                                    let _ = self.tx_primary.send(serialized).await;
+                                    continue;
                                 },
                                 Err(e) => {
                                     error!("{}", e);
@@ -142,6 +153,10 @@ impl Synchronizer {
                             let fut = Self::waiter(digest.clone(), self.store.clone(), deliver, rx_cancel);
                             waiting.push(fut);
                             self.pending.insert(digest, (self.round, tx_cancel, now));
+                        }
+
+                        if missing.is_empty() {
+                            continue;
                         }
 
                         // Send sync request to a single node. If this fails, we will send it
