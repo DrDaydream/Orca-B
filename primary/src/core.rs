@@ -246,7 +246,7 @@ impl Core {
             );
             header.verify(&self.committee)?;
             return self
-                .process_stored_proposal(StoredProposalHeader::Metadata(header, false))
+                .process_stored_proposal(StoredProposalHeader::Metadata(header))
                 .await;
         }
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
@@ -443,7 +443,7 @@ impl Core {
             None => return Ok(()),
         };
         if let Some(parent) = parent {
-            self.process_stored_proposal(StoredProposalHeader::Metadata(parent, false))
+            self.process_stored_proposal(StoredProposalHeader::Metadata(parent))
                 .await?;
         } else if !self.pending_headers.contains_key(&digest) {
             self.request_proposals(vec![digest], round, peer);
