@@ -482,27 +482,41 @@ pub(crate) fn spawn_proposal_processors(
                 biased;
                 Some((id, result)) = preparing.next(), if !preparing.is_empty() => {
                     let retry = active.remove(&id).expect("Untracked remote preparation");
-                    match result {
-                        Ok(true) => delivered.record(id.clone(), capacity),
-                        Ok(false) => (),
-                        Err(error) => report(Err(error)),
-                    }
-                    if let Some(proposal) = retry {
-                        if requested(&proposal.1.digest) {
-                            active.insert(id, None);
-                            preparing.push(prepare(proposal));
+                    let stored = match result {
+                        Ok(true) => {
+                            delivered.record(id.clone(), capacity);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(error) => {
+                            report(Err(error));
+                            false
+                        }
+                    };
+                    if !stored {
+                        if let Some(proposal) = retry {
+                            if requested(&proposal.1.digest) {
+                                active.insert(id, None);
+                                preparing.push(prepare(proposal));
+                            }
                         }
                     }
                 }
                 Some(result) = checking.next(), if !checking.is_empty() && preparing.len() < limit => {
                     match result.expect("Proposal validation task failed") {
                         Ok((header, guard)) => {
-                            let requested = requested(&guard.digest);
+                            let is_old = old(header.round);
+                            let is_requested = requested(&guard.digest);
                             if let Some(retry) = active.get_mut(&header.id) {
-                                if requested {
+                                if is_old && is_requested {
                                     *retry = Some((header, guard));
                                 }
-                            } else if !(delivered.ids.contains(&header.id) || old(header.round)) || requested {
+                            } else if is_old {
+                                if is_requested {
+                                    active.insert(header.id.clone(), None);
+                                    preparing.push(prepare((header, guard)));
+                                }
+                            } else if !delivered.ids.contains(&header.id) {
                                 active.insert(header.id.clone(), None);
                                 preparing.push(prepare((header, guard)));
                             }
@@ -513,8 +527,13 @@ pub(crate) fn spawn_proposal_processors(
                 proposal = rx_remote.recv(), if open && checking.len() < limit => {
                     match proposal {
                         Some((header, guard)) => {
-                            let known = active.contains_key(&header.id) || delivered.ids.contains(&header.id);
-                            if !(known || old(header.round)) || requested(&guard.digest) {
+                            let is_old = old(header.round);
+                            let should_process = if is_old {
+                                !active.contains_key(&header.id) && requested(&guard.digest)
+                            } else {
+                                !active.contains_key(&header.id) && !delivered.ids.contains(&header.id)
+                            };
+                            if should_process {
                                 let committee = Arc::clone(&remote_committee);
                                 checking.push(tokio::task::spawn_blocking(move || {
                                     header.verify(&committee)?;
