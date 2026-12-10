@@ -13,7 +13,7 @@ use crate::proposal_processor::{
 };
 use crate::proposer::ProposerMessage;
 use crate::synchronizer::Synchronizer;
-use crate::verified_vote::VerifiedGrbcVote;
+use crate::verified_vote::{VerifiedGrbcVote, VotePruneFilter};
 use crate::vote_sender::VoteDispatch;
 use bytes::Bytes;
 use config::{Committee, Stake};
@@ -39,6 +39,7 @@ pub mod core_tests;
 
 const CORE_WORK_BUDGET: usize = 32;
 const NETWORK_WORK_PER_TURN: usize = 8;
+const VERIFIED_VOTES_PER_TURN: usize = 8;
 const REPAIR_FANOUT: usize = 3;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
@@ -91,6 +92,10 @@ pub struct Core {
     /// Compact metadata delivered after full proposal validation and storage.
     rx_proposals: Receiver<StoredProposalHeader>,
     in_flight: ProposalTracker,
+    /// Pre-verified GRBC votes offloaded from network receiver tasks.
+    rx_verified_votes: Option<Receiver<Vec<VerifiedGrbcVote>>>,
+    verified_vote_batch: std::vec::IntoIter<VerifiedGrbcVote>,
+    vote_prune: Option<Arc<VotePruneFilter>>,
     /// Unconsumed votes from one wire batch, retained across bounded bursts.
     vote_batch: std::vec::IntoIter<GrbcVote>,
     tx_votes: Sender<VoteDispatch>,
@@ -158,6 +163,8 @@ impl Core {
         consensus_round: Arc<AtomicU64>,
         gc_depth: Round,
         rx_primaries: Receiver<PrimaryMessage>,
+        rx_verified_votes: Option<Receiver<Vec<VerifiedGrbcVote>>>,
+        vote_prune: Option<Arc<VotePruneFilter>>,
         rx_proposals: Receiver<StoredProposalHeader>,
         in_flight: ProposalTracker,
         tx_votes: Sender<VoteDispatch>,
@@ -181,6 +188,9 @@ impl Core {
                 consensus_round,
                 gc_depth,
                 rx_primaries,
+                rx_verified_votes,
+                verified_vote_batch: Vec::new().into_iter(),
+                vote_prune,
                 rx_proposals,
                 in_flight,
                 vote_batch: Vec::new().into_iter(),
@@ -463,7 +473,9 @@ impl Core {
         if !state.append(vote, &self.committee, header)? {
             return Ok(false);
         }
-        Ok(match vote.phase {
+        let echo_quorum = state.echo_weight >= self.quorum_threshold
+            || state.ready_weight >= self.validity_threshold;
+        let crossed = match vote.phase {
             GrbcPhase::Echo => {
                 previous < self.quorum_threshold && state.echo_weight >= self.quorum_threshold
             }
@@ -473,7 +485,13 @@ impl Core {
                     || (previous < self.quorum_threshold
                         && state.ready_weight >= self.quorum_threshold)
             }
-        })
+        };
+        if echo_quorum {
+            if let Some(prune) = &self.vote_prune {
+                prune.mark_echo_done(&header.id, header.round);
+            }
+        }
+        Ok(crossed)
     }
 
     async fn save_local_vote(&mut self, vote: GrbcVote) -> DagResult<()> {
@@ -703,6 +721,37 @@ impl Core {
         self.evaluate_grbc(header).await
     }
 
+    /// Check already-verified state to skip duplicate or post-quorum votes
+    /// before paying for Ed25519 verification. Only authenticated state is
+    /// consulted, so forged votes can never suppress genuine ones.
+    fn is_redundant_vote(&self, vote: &GrbcVote) -> bool {
+        if self.grbc_finished(&vote.id) {
+            return true;
+        }
+        if let Some(state) = self.votes_aggregators.get(&vote.id) {
+            if state.contains(vote.phase, &vote.author) {
+                return true;
+            }
+            if vote.phase == GrbcPhase::Echo
+                && (state.echo_weight >= self.quorum_threshold
+                    || state.ready_weight >= self.validity_threshold)
+            {
+                return true;
+            }
+        }
+        if !self.proposal_headers.contains_key(&vote.id) {
+            if let Some(pending) = self.pending_votes.get(&vote.id) {
+                if pending
+                    .iter()
+                    .any(|v| v.author == vote.author && v.phase == vote.phase)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     async fn process_grbc_vote(&mut self, vote: GrbcVote) -> DagResult<()> {
         // Terminal instances cannot gain weight or trigger repair. No untrusted
         // vote fields are applied when dropping this obsolete message.
@@ -712,7 +761,17 @@ impl Core {
         if vote.round < self.gc_round {
             return self.historical_ready(vote).await;
         }
+        if self.is_redundant_vote(&vote) {
+            return Ok(());
+        }
         let vote = VerifiedGrbcVote::verify(vote, &self.committee, &self.vote_verifier)?;
+        self.apply_verified_grbc_vote(vote).await
+    }
+
+    async fn apply_verified_grbc_vote(&mut self, vote: VerifiedGrbcVote) -> DagResult<()> {
+        if self.is_redundant_vote(&vote) {
+            return Ok(());
+        }
         if !self.proposal_headers.contains_key(&vote.id) {
             let digest = vote.block_digest();
             let pending = self.pending_votes.entry(vote.id.clone()).or_default();
@@ -749,6 +808,24 @@ impl Core {
             // a validated instance crosses a threshold that can advance GRBC.
             let header = self.proposal_headers[&vote.id].clone();
             self.evaluate_grbc(&header).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_vote_burst(&mut self, pending: &mut Vec<GrbcVote>) -> DagResult<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(pending);
+        for verified in VerifiedGrbcVote::verify_batch(batch, &self.committee, &self.vote_verifier) {
+            match verified {
+                Ok(vote) => match self.apply_verified_grbc_vote(vote).await {
+                    Err(error @ DagError::StoreError(_)) => return Err(error),
+                    Err(error) => warn!("Ignoring primary message: {}", error),
+                    Ok(()) => (),
+                },
+                Err(error) => warn!("Ignoring primary message: {}", error),
+            }
         }
         Ok(())
     }
@@ -904,15 +981,18 @@ impl Core {
         }
         let digest = block.digest();
         self.store
-            .write(digest.to_vec(), bincode::serialize(block)?)
-            .await;
-        self.store
-            .write(EchoParents::marker(&digest), digest.to_vec())
+            .write_batch(vec![
+                (digest.to_vec(), bincode::serialize(block)?),
+                (EchoParents::marker(&digest), digest.to_vec()),
+            ])
             .await;
         self.echo_parents.finish(digest, block.round());
         self.echo_parents.forget_child(&block.header);
         if block.round() >= self.gc_round {
             self.completed.insert(block.header.id.clone());
+            if let Some(prune) = &self.vote_prune {
+                prune.mark_finished(&block.header.id, block.round());
+            }
         }
         Ok(true)
     }
@@ -1113,25 +1193,86 @@ impl Core {
                 Ok(()) => (),
             }
         }
+        for _ in 0..VERIFIED_VOTES_PER_TURN {
+            let vote = match self.verified_vote_batch.next() {
+                Some(vote) => vote,
+                None => match self
+                    .rx_verified_votes
+                    .as_mut()
+                    .and_then(|rx| rx.try_recv().ok())
+                {
+                    Some(batch) => {
+                        self.verified_vote_batch = batch.into_iter();
+                        match self.verified_vote_batch.next() {
+                            Some(vote) => vote,
+                            None => continue,
+                        }
+                    }
+                    None => break,
+                },
+            };
+            match self.apply_verified_grbc_vote(vote).await {
+                Err(error @ DagError::StoreError(_)) => return Err(error),
+                Err(error) => warn!("Ignoring primary message: {}", error),
+                Ok(()) => (),
+            }
+        }
         // Count both envelopes and individual votes. Drain a wire batch
-        // before accepting the next frame on the same channel.
+        // before accepting the next frame on the same channel, batch-verifying
+        // contiguous active GRBC votes together via Ed25519 batch verification.
+        let mut vote_burst: Vec<GrbcVote> = Vec::with_capacity(NETWORK_WORK_PER_TURN);
+        let mut drained = false;
         for _ in 0..NETWORK_WORK_PER_TURN {
             let message = match self.vote_batch.next() {
                 Some(vote) => PrimaryMessage::GrbcVote(vote),
                 None => match first.take().or_else(|| self.rx_primaries.try_recv().ok()) {
                     Some(message) => message,
-                    None => return Ok(()),
+                    None => {
+                        drained = true;
+                        break;
+                    }
                 },
             };
-            if let PrimaryMessage::GrbcVoteBatch(batch) = message {
-                self.vote_batch = batch.into_votes().into_iter();
-                continue;
+            match message {
+                PrimaryMessage::GrbcVoteBatch(batch) => {
+                    self.vote_batch = batch.into_votes().into_iter();
+                }
+                PrimaryMessage::GrbcVote(vote) => {
+                    if self.grbc_finished(&vote.id) {
+                        continue;
+                    }
+                    if vote.round < self.gc_round {
+                        self.flush_vote_burst(&mut vote_burst).await?;
+                        match self.historical_ready(vote).await {
+                            Err(error @ DagError::StoreError(_)) => return Err(error),
+                            Err(error @ DagError::TooOld(..)) => debug!("{}", error),
+                            Err(error) => warn!("Ignoring primary message: {}", error),
+                            Ok(()) => (),
+                        }
+                        continue;
+                    }
+                    if self.is_redundant_vote(&vote)
+                        || vote_burst.iter().any(|v| {
+                            v.id == vote.id && v.author == vote.author && v.phase == vote.phase
+                        })
+                    {
+                        continue;
+                    }
+                    vote_burst.push(vote);
+                }
+                other => {
+                    self.flush_vote_burst(&mut vote_burst).await?;
+                    match self.process_primary_message(other).await {
+                        Err(error @ DagError::StoreError(_)) => return Err(error),
+                        Err(error) => warn!("Ignoring primary message: {}", error),
+                        Ok(()) => (),
+                    }
+                }
             }
-            match self.process_primary_message(message).await {
-                Err(error @ DagError::StoreError(_)) => return Err(error),
-                Err(error) => warn!("Ignoring primary message: {}", error),
-                Ok(()) => (),
-            }
+        }
+        self.flush_vote_burst(&mut vote_burst).await?;
+        if drained {
+            return Ok(());
         }
         // Only a full burst needs an explicit yield; an empty input queue goes
         // straight back to select without an extra low-load context switch.
@@ -1192,6 +1333,15 @@ impl Core {
         }
     }
 
+    async fn recv_verified_votes(
+        rx: &mut Option<Receiver<Vec<VerifiedGrbcVote>>>,
+    ) -> Option<Vec<VerifiedGrbcVote>> {
+        match rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
     // Main loop listening to incoming messages.
     pub async fn run(&mut self) {
         let tx_votes = self.tx_votes.clone();
@@ -1208,6 +1358,11 @@ impl Core {
                     self.dispatch_saved_votes(permit.expect("Vote sender stopped"));
                     Ok(())
                 }
+                Some(batch) = Self::recv_verified_votes(&mut self.rx_verified_votes), if self.verified_vote_batch.len() == 0 && self.rx_verified_votes.is_some() => {
+                    self.verified_vote_batch = batch.into_iter();
+                    Ok(())
+                }
+                _ = std::future::ready(()), if self.verified_vote_batch.len() != 0 => Ok(()),
                 Some(message) = self.rx_primaries.recv(), if self.vote_batch.len() == 0 => {
                     primary = Some(message);
                     Ok(())
@@ -1357,6 +1512,9 @@ impl Core {
         self.finish_jump_parents
             .retain(|round, _| *round >= oldest_jump_round);
 
+        if let Some(prune) = &self.vote_prune {
+            prune.clean(gc_round);
+        }
         self.cancel_handlers.retain(|round, _| *round >= gc_round);
         self.gc_round = gc_round;
     }

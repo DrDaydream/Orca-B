@@ -18,6 +18,7 @@ type ReadWaiters = HashMap<Key, VecDeque<oneshot::Sender<StoreResult<Value>>>>;
 
 pub enum StoreCommand {
     Write(Key, Value),
+    WriteBatch(Vec<(Key, Value)>),
     WriteBatchIfAbsent(BTreeMap<Key, Value>, oneshot::Sender<StoreResult<usize>>),
     RestoreWorkerReceipts(oneshot::Sender<StoreResult<()>>),
     Read(Key, oneshot::Sender<StoreResult<Option<Value>>>),
@@ -54,6 +55,9 @@ impl Store {
                 match command {
                     StoreCommand::Write(key, value) => {
                         Self::put(&db, &mut obligations, key, value);
+                    }
+                    StoreCommand::WriteBatch(entries) => {
+                        Self::put_batch(&db, &mut obligations, entries);
                     }
                     StoreCommand::WriteBatchIfAbsent(entries, sender) => {
                         // This actor owns every write, so the existence check and
@@ -117,6 +121,30 @@ impl Store {
         Ok(Self { channel: tx })
     }
 
+    fn put_batch(db: &rocksdb::DB, obligations: &mut ReadWaiters, entries: Vec<(Key, Value)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        for (key, value) in &entries {
+            batch.put(key, value);
+        }
+        if let Err(error) = db.write(batch) {
+            log::error!(
+                "RocksDB batch write failed in {}: {}",
+                db.path().display(),
+                error
+            );
+        }
+        for (key, value) in entries {
+            if let Some(mut senders) = obligations.remove(&key) {
+                while let Some(sender) = senders.pop_front() {
+                    let _ = sender.send(Ok(value.clone()));
+                }
+            }
+        }
+    }
+
     fn put(db: &rocksdb::DB, obligations: &mut ReadWaiters, key: Key, value: Value) {
         if let Err(error) = db.put(&key, &value) {
             log::error!(
@@ -175,6 +203,12 @@ impl Store {
     pub async fn write(&mut self, key: Key, value: Value) {
         if let Err(e) = self.channel.send(StoreCommand::Write(key, value)).await {
             panic!("Failed to send Write command to store: {}", e);
+        }
+    }
+
+    pub async fn write_batch(&mut self, entries: Vec<(Key, Value)>) {
+        if let Err(e) = self.channel.send(StoreCommand::WriteBatch(entries)).await {
+            panic!("Failed to send WriteBatch command to store: {}", e);
         }
     }
 

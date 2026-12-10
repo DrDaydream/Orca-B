@@ -218,6 +218,14 @@ impl Core {
                     .stale_parent(&digest, vote.round, self.gc_round),
             DagError::TooOld(vote.id.clone(), vote.round)
         );
+        if self
+            .echo_parents
+            .waiting
+            .get(&digest)
+            .map_or(false, |entry| entry.historical_readies.contains(&vote.author))
+        {
+            return Ok(());
+        }
         let vote = VerifiedGrbcVote::verify(vote, &self.committee, &self.vote_verifier)?;
         let entry = self
             .echo_parents

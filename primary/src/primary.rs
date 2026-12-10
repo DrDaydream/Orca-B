@@ -16,7 +16,9 @@ use crate::proposal_processor::{
 };
 use crate::proposer::Proposer;
 use crate::synchronizer::Synchronizer;
+use crate::verified_vote::{VerifiedGrbcVote, VotePruneFilter};
 use crate::vote_sender::spawn_vote_sender;
+use crypto::SignatureVerifier;
 use async_trait::async_trait;
 use bincode::Options;
 use bytes::Bytes;
@@ -117,8 +119,8 @@ impl AbaByteCounters {
                 "Benchmark ABA bytes at_us {} elapsed_us {} sent {} received {}",
                 at.as_micros(),
                 started.elapsed().as_micros(),
-                self.sent.load(Ordering::Relaxed),
-                self.received.load(Ordering::Relaxed),
+                self.sent.load(std::sync::atomic::Ordering::Relaxed),
+                self.received.load(std::sync::atomic::Ordering::Relaxed),
             ),
             Err(error) => log::warn!("Benchmark ABA timestamp unavailable: {}", error),
         }
@@ -298,6 +300,11 @@ impl Primary {
         let (tx_sync_headers, rx_sync_headers) = channel(CHANNEL_CAPACITY);
         let (tx_headers_loopback, rx_headers_loopback) = channel(CHANNEL_CAPACITY);
         let (tx_primary_messages, rx_primary_messages) = channel(CHANNEL_CAPACITY);
+        let (tx_verified_votes, rx_verified_votes) = channel(CHANNEL_CAPACITY);
+        let vote_prune = Arc::new(VotePruneFilter::default());
+        let vote_verifier = Arc::new(SignatureVerifier::new(
+            committee.authorities.keys().copied(),
+        ));
         // Keep incoming proposal processing separate from signed control votes.
         let (tx_remote_proposals, rx_remote_proposals) = channel(32);
         let (tx_stored_proposals, rx_stored_proposals) = channel(CHANNEL_CAPACITY);
@@ -341,6 +348,14 @@ impl Primary {
                 tx_remote_proposals,
                 in_flight: in_flight.clone(),
                 tx_cert_requests: tx_cert_requests.clone(),
+                vote_ingress: Some(VoteIngressVerifier {
+                    committee: committee.clone(),
+                    verifier: vote_verifier,
+                    prune: vote_prune.clone(),
+                    consensus_round: consensus_round.clone(),
+                    gc_depth: parameters.gc_depth,
+                    tx_verified_votes,
+                }),
             },
         );
         info!(
@@ -432,6 +447,8 @@ impl Primary {
             consensus_round.clone(),
             parameters.gc_depth,
             /* rx_primaries */ rx_primary_messages,
+            /* rx_verified_votes */ Some(rx_verified_votes),
+            /* vote_prune */ Some(vote_prune),
             rx_stored_proposals,
             in_flight,
             tx_votes.clone(),
@@ -490,6 +507,16 @@ impl Primary {
     }
 }
 
+#[derive(Clone)]
+struct VoteIngressVerifier {
+    committee: Committee,
+    verifier: Arc<SignatureVerifier>,
+    prune: Arc<VotePruneFilter>,
+    consensus_round: Arc<AtomicU64>,
+    gc_depth: Round,
+    tx_verified_votes: Sender<Vec<VerifiedGrbcVote>>,
+}
+
 /// Defines how the network receiver handles incoming primary messages.
 #[derive(Clone)]
 struct PrimaryReceiverHandler {
@@ -497,6 +524,7 @@ struct PrimaryReceiverHandler {
     tx_remote_proposals: Sender<QueuedProposal>,
     in_flight: ProposalTracker,
     tx_cert_requests: Sender<RepairRequest>,
+    vote_ingress: Option<VoteIngressVerifier>,
 }
 
 /// Dedicated ABA ingress. Authentication and decoding happen outside Core;
@@ -567,6 +595,12 @@ impl MessageHandler for PrimaryReceiverHandler {
                 .send(RepairRequest::Votes(missing, requestor))
                 .await
                 .expect("Failed to send vote repair request"),
+            PrimaryMessage::GrbcVote(vote) if self.vote_ingress.is_some() => {
+                self.dispatch_votes(vec![vote]).await;
+            }
+            PrimaryMessage::GrbcVoteBatch(batch) if self.vote_ingress.is_some() => {
+                self.dispatch_votes(batch.into_votes()).await;
+            }
             request => self
                 .tx_primary_messages
                 .send(request)
@@ -574,6 +608,51 @@ impl MessageHandler for PrimaryReceiverHandler {
                 .expect("Failed to send certificate"),
         }
         Ok(())
+    }
+}
+
+impl PrimaryReceiverHandler {
+    async fn dispatch_votes(&self, votes: Vec<GrbcVote>) {
+        let ingress = self
+            .vote_ingress
+            .as_ref()
+            .expect("Checked vote_ingress presence");
+        let oldest = ingress
+            .consensus_round
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(ingress.gc_depth);
+        let mut active = Vec::with_capacity(votes.len());
+        for vote in votes {
+            if vote.round < oldest {
+                self.tx_primary_messages
+                    .send(PrimaryMessage::GrbcVote(vote))
+                    .await
+                    .expect("Failed to forward historical GRBC vote");
+                continue;
+            }
+            if ingress.prune.is_redundant(&vote) {
+                continue;
+            }
+            active.push(vote);
+        }
+        if active.is_empty() {
+            return;
+        }
+        let mut verified = Vec::with_capacity(active.len());
+        for result in VerifiedGrbcVote::verify_batch(active, &ingress.committee, &ingress.verifier)
+        {
+            match result {
+                Ok(vote) => verified.push(vote),
+                Err(error) => log::warn!("Ignoring primary message: {}", error),
+            }
+        }
+        if !verified.is_empty() {
+            ingress
+                .tx_verified_votes
+                .send(verified)
+                .await
+                .expect("Failed to send verified GRBC votes");
+        }
     }
 }
 

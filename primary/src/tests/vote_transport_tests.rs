@@ -63,6 +63,7 @@ async fn dependency_repair_with_local_payload_does_not_download_it_again() {
         tx_remote_proposals: channel(10).0,
         in_flight: ProposalTracker::default(),
         tx_cert_requests,
+        vote_ingress: None,
     };
     let ingress = tokio::spawn(async move {
         let (socket, _) = requests.accept().await.unwrap();
@@ -159,6 +160,7 @@ async fn echo_and_ready_bypass_a_blocked_proposal_connection() {
         tx_remote_proposals,
         tx_cert_requests,
         in_flight: in_flight.clone(),
+        vote_ingress: None,
     };
     // Use the production handler, with an independent dispatch task per socket.
     let accept = tokio::spawn(async move {

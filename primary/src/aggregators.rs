@@ -28,6 +28,13 @@ impl GrbcVotesAggregator {
         }
     }
 
+    pub fn contains(&self, phase: GrbcPhase, author: &PublicKey) -> bool {
+        match phase {
+            GrbcPhase::Echo => self.echoes.contains(author),
+            GrbcPhase::Ready => self.readies.contains(author),
+        }
+    }
+
     pub fn append(
         &mut self,
         vote: &VerifiedGrbcVote,
