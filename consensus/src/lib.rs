@@ -600,6 +600,9 @@ impl State {
         self.pending_locks
             .retain(|(round, _, _, _), _| active_aba.contains(round));
         self.prune_witness_fetches();
+        if gc_round == 0 {
+            return;
+        }
         let mut pinned = self.pinned_lock_headers();
         // A FINISH waiting for a parent keeps both its body and its grade.
         // The GC window can move while that parent is being recovered.
@@ -1112,6 +1115,12 @@ impl Consensus {
                         continue;
                     }
                 };
+
+            // Flush newly accepted blocks to Core immediately so the proposer can
+            // advance rounds in parallel with commit ordering and GC below.
+            if !state.admission.newly_accepted.is_empty() {
+                self.flush_admission(&mut state).await;
+            }
 
             // Refresh only cached orders affected by newly arrived forced
             // causal history; this avoids rescanning historical leaders.

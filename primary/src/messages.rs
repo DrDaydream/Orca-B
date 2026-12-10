@@ -116,6 +116,20 @@ impl ConsensusNetworkMessage {
             .verify(&self.digest(), &self.author)
             .map_err(DagError::from)
     }
+
+    pub fn verify_with_verifier(
+        &self,
+        committee: &Committee,
+        verifier: &SignatureVerifier,
+    ) -> DagResult<()> {
+        ensure!(
+            committee.stake(&self.author) > 0,
+            DagError::UnknownAuthority(self.author)
+        );
+        verifier
+            .verify(&self.signature, &self.digest(), &self.author)
+            .map_err(DagError::from)
+    }
 }
 
 impl Hash for ConsensusNetworkMessage {
@@ -180,7 +194,7 @@ impl Header {
         }
     }
 
-    pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+    fn verify_fields(&self, committee: &Committee) -> DagResult<()> {
         // Ensure the header id is well formed.
         ensure!(self.digest() == self.id, DagError::InvalidHeaderId);
 
@@ -202,10 +216,28 @@ impl Header {
                 .worker(&self.author, &worker_id)
                 .map_err(|_| DagError::MalformedHeader(self.id.clone()))?;
         }
+        Ok(())
+    }
+
+    pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+        self.verify_fields(committee)?;
 
         // Check the signature.
         self.signature
             .verify(&self.id, &self.author)
+            .map_err(DagError::from)
+    }
+
+    pub fn verify_with_verifier(
+        &self,
+        committee: &Committee,
+        verifier: &SignatureVerifier,
+    ) -> DagResult<()> {
+        self.verify_fields(committee)?;
+
+        // Check the signature using pre-decoded committee keys.
+        verifier
+            .verify(&self.signature, &self.id, &self.author)
             .map_err(DagError::from)
     }
 }

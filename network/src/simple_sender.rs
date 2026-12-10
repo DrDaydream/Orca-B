@@ -129,7 +129,10 @@ impl Connection {
     async fn run(&mut self) {
         // Try to connect to the peer.
         let (mut writer, mut reader) = match TcpStream::connect(self.address).await {
-            Ok(stream) => Framed::new(stream, LengthDelimitedCodec::new()).split(),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                Framed::new(stream, LengthDelimitedCodec::new()).split()
+            }
             Err(e) => {
                 warn!(
                     "{}",

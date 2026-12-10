@@ -246,6 +246,7 @@ impl Connection {
         loop {
             match TcpStream::connect(self.address).await {
                 Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
                     info!("Outgoing connection established with {}", self.address);
 
                     // Reset the delay.

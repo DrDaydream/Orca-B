@@ -8,7 +8,7 @@ use crate::proposal_store::{load_proposal, store_verified_proposal};
 use crate::synchronizer::Synchronizer;
 use bytes::Bytes;
 use config::Committee;
-use crypto::{Digest, PublicKey};
+use crypto::{Digest, PublicKey, SignatureVerifier};
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use log::{debug, warn};
 use network::{CancelHandler, ReliableSender};
@@ -214,21 +214,21 @@ impl StoredProposalHeader {
     }
 }
 
-async fn verify_and_serialize_proposal(
+fn verify_and_serialize_local_proposal(
     header: Header,
-    committee: Committee,
+    committee: &Committee,
+    verifier: Option<&SignatureVerifier>,
 ) -> DagResult<(Header, Bytes)> {
-    tokio::task::spawn_blocking(move || {
-        header.verify(&committee)?;
-        let message = PrimaryMessage::Header(header);
-        let bytes = Bytes::from(bincode::serialize(&message)?);
-        match message {
-            PrimaryMessage::Header(header) => Ok::<_, DagError>((header, bytes)),
-            _ => unreachable!(),
-        }
-    })
-    .await
-    .expect("Proposal validation task failed")
+    match verifier {
+        Some(verifier) => header.verify_with_verifier(committee, verifier)?,
+        None => header.verify(committee)?,
+    }
+    let message = PrimaryMessage::Header(header);
+    let bytes = Bytes::from(bincode::serialize(&message)?);
+    match message {
+        PrimaryMessage::Header(header) => Ok((header, bytes)),
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +301,7 @@ pub(crate) fn try_broadcast(
     (handlers, deferred)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn prepare_local_proposal(
     header: Header,
     committee: Committee,
@@ -309,7 +310,20 @@ pub(crate) async fn prepare_local_proposal(
     in_flight: ProposalGuard,
     tx: &CoreHeaderSender,
 ) -> DagResult<(Vec<CancelHandler>, Vec<SocketAddr>)> {
-    let (header, bytes) = verify_and_serialize_proposal(header, committee).await?;
+    prepare_local_proposal_with_verifier(header, &committee, None, store, outbound, in_flight, tx)
+        .await
+}
+
+async fn prepare_local_proposal_with_verifier(
+    header: Header,
+    committee: &Committee,
+    verifier: Option<&SignatureVerifier>,
+    store: &mut Store,
+    outbound: (&mut ReliableSender, Vec<SocketAddr>),
+    in_flight: ProposalGuard,
+    tx: &CoreHeaderSender,
+) -> DagResult<(Vec<CancelHandler>, Vec<SocketAddr>)> {
+    let (header, bytes) = verify_and_serialize_local_proposal(header, committee, verifier)?;
     let (network, addresses) = outbound;
     let dispatch = try_broadcast(network, addresses, bytes);
     let header = StoredProposalHeader::store(store, header, Some(in_flight)).await?;
@@ -423,6 +437,10 @@ pub(crate) fn spawn_proposal_processors(
 ) {
     // A remote payload check cannot block local proposals or signed GRBC votes.
     let remote_committee = Arc::new(committee.clone());
+    let shared_verifier = Arc::new(SignatureVerifier::new(
+        committee.authorities.keys().copied(),
+    ));
+    let remote_verifier = Arc::clone(&shared_verifier);
     let remote_store = store.clone();
     let remote_round = consensus_round.clone();
     let remote_tx = tx.clone();
@@ -535,8 +553,9 @@ pub(crate) fn spawn_proposal_processors(
                             };
                             if should_process {
                                 let committee = Arc::clone(&remote_committee);
+                                let verifier = Arc::clone(&remote_verifier);
                                 checking.push(tokio::task::spawn_blocking(move || {
-                                    header.verify(&committee)?;
+                                    header.verify_with_verifier(&committee, &verifier)?;
                                     Ok((header, guard))
                                 }));
                             }
@@ -583,10 +602,16 @@ pub(crate) fn spawn_proposal_processors(
                         let round = header.round;
                         let guard = in_flight.track(&header);
                         let digest = guard.digest.clone();
-                        let (handlers, deferred) = prepare_local_proposal(
-                            header, committee.clone(), &mut store,
-                            (&mut network, addresses.clone()), guard, &tx,
-                        ).await?;
+                        let (handlers, deferred) = prepare_local_proposal_with_verifier(
+                            header,
+                            &committee,
+                            Some(&shared_verifier),
+                            &mut store,
+                            (&mut network, addresses.clone()),
+                            guard,
+                            &tx,
+                        )
+                        .await?;
                         pending.entry(round).or_default().extend(handlers);
                         for address in deferred {
                             // A saturated replay queue leaves recovery to the

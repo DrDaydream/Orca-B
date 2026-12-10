@@ -106,6 +106,15 @@ impl BatchMaker {
                 Some(transaction) = self.rx_transaction.recv() => {
                     self.current_batch_size += transaction.len();
                     self.current_batch.push(transaction);
+                    while self.current_batch_size < self.batch_size {
+                        match self.rx_transaction.try_recv() {
+                            Ok(tx) => {
+                                self.current_batch_size += tx.len();
+                                self.current_batch.push(tx);
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     if self.current_batch_size >= self.batch_size {
                         self.seal().await;
                         timer.as_mut().reset(Instant::now() + Duration::from_millis(self.max_batch_delay));
@@ -120,9 +129,6 @@ impl BatchMaker {
                     timer.as_mut().reset(Instant::now() + Duration::from_millis(self.max_batch_delay));
                 }
             }
-
-            // Give the change to schedule other tasks.
-            tokio::task::yield_now().await;
         }
     }
 
@@ -168,15 +174,15 @@ impl BatchMaker {
             info!("Batch {:?} contains {} B", digest, size);
         }
 
-        // Broadcast the batch through the network.
+        // Broadcast the batch through the network without cloning the underlying buffer.
         let (names, addresses): (Vec<_>, _) = self.workers_addresses.iter().cloned().unzip();
-        let bytes = Bytes::from(serialized.clone());
-        let handlers = self.network.broadcast(addresses, bytes).await;
+        let bytes = Bytes::from(serialized);
+        let handlers = self.network.broadcast(addresses, bytes.clone()).await;
 
         // Send the batch through the deliver channel for further processing.
         self.tx_message
             .send(QuorumWaiterMessage {
-                batch: serialized,
+                batch: bytes,
                 handlers: names.into_iter().zip(handlers.into_iter()).collect(),
             })
             .await

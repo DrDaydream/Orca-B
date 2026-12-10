@@ -9,7 +9,7 @@ use crate::messages::{
     Certificate, ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcVote,
     GrbcVoteBatch as VoteBatch, Header,
 };
-use crate::payload_receiver::PayloadReceiver;
+use crate::payload_receiver::{PayloadReceiver, ReceiptCache};
 use crate::proposal_processor::{
     spawn_proposal_processors, spawn_repaired_headers, CoreHeaderSender, ProposalTracker,
     QueuedProposal,
@@ -38,7 +38,10 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use store::Store;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tokio::time::{sleep, Duration};
+#[cfg(feature = "benchmark")]
+use tokio::time::sleep;
+#[cfg(any(feature = "benchmark", test))]
+use tokio::time::Duration;
 
 /// The default channel capacity for each channel of the primary.
 pub const CHANNEL_CAPACITY: usize = 1_000;
@@ -149,17 +152,12 @@ fn spawn_aba_broadcaster(
         loop {
             tokio::select! {
                 Some(mut messages) = rx_messages.recv() => {
-                    // Coalesce independent ABA instances before signing. Other
-                    // consensus commands are handled by the separate router.
-                    let deadline = sleep(Duration::from_millis(1));
-                    tokio::pin!(deadline);
-                    loop {
-                        tokio::select! {
-                            () = &mut deadline => break,
-                            next = rx_messages.recv() => match next {
-                                Some(mut more) => messages.append(&mut more),
-                                None => break,
-                            },
+                    // Coalesce only ABA batches already queued; never stall a broadcast
+                    // on a sleep timer when no additional ABA traffic is waiting.
+                    for _ in 1..32 {
+                        match rx_messages.try_recv() {
+                            Ok(mut more) => messages.append(&mut more),
+                            Err(_) => break,
                         }
                     }
                     let groups = if crate::adversary::schedule_aba() {
@@ -305,6 +303,7 @@ impl Primary {
         let vote_verifier = Arc::new(SignatureVerifier::new(
             committee.authorities.keys().copied(),
         ));
+        let aba_verifier = Arc::clone(&vote_verifier);
         // Keep incoming proposal processing separate from signed control votes.
         let (tx_remote_proposals, rx_remote_proposals) = channel(CHANNEL_CAPACITY);
         let (tx_stored_proposals, rx_stored_proposals) = channel(CHANNEL_CAPACITY);
@@ -373,6 +372,7 @@ impl Primary {
             address,
             AbaReceiverHandler {
                 committee: committee.clone(),
+                verifier: aba_verifier,
                 tx_consensus: tx_consensus.clone(),
                 #[cfg(feature = "benchmark")]
                 aba_bytes: aba_bytes.clone(),
@@ -399,7 +399,13 @@ impl Primary {
             name, address
         );
 
-        let synchronizer = Synchronizer::new(name, store.clone(), tx_sync_headers);
+        let receipts = ReceiptCache::default();
+        let synchronizer = Synchronizer::with_receipts(
+            name,
+            store.clone(),
+            tx_sync_headers,
+            receipts.clone(),
+        );
 
         // The `SignatureService` is used to require signatures on specific digests.
         let signature_service = SignatureService::new(secret);
@@ -463,7 +469,7 @@ impl Primary {
         GarbageCollector::spawn(&name, &committee, rx_cleanup);
 
         // Only other authors' digests feed the worker availability store.
-        PayloadReceiver::spawn(store.clone(), rx_others_digests);
+        PayloadReceiver::spawn_with_cache(store.clone(), rx_others_digests, receipts);
 
         // Resume a header when all its local worker receipts arrive.
         HeaderWaiter::spawn(
@@ -532,6 +538,7 @@ struct PrimaryReceiverHandler {
 #[derive(Clone)]
 struct AbaReceiverHandler {
     committee: Committee,
+    verifier: Arc<SignatureVerifier>,
     tx_consensus: ConsensusSender,
     #[cfg(feature = "benchmark")]
     aba_bytes: AbaByteCounters,
@@ -549,7 +556,7 @@ impl MessageHandler for AbaReceiverHandler {
             .fetch_add(serialized.len() as u64 + 4, Ordering::Relaxed);
         let message: ConsensusNetworkMessage =
             bincode::deserialize(&serialized).map_err(DagError::SerializationError)?;
-        message.verify(&self.committee)?;
+        message.verify_with_verifier(&self.committee, &self.verifier)?;
         let batch = bincode::deserialize::<Vec<Vec<u8>>>(&message.payload)
             .map_err(DagError::SerializationError)?;
 

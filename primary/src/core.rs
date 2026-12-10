@@ -39,7 +39,7 @@ pub mod core_tests;
 
 const CORE_WORK_BUDGET: usize = 32;
 const NETWORK_WORK_PER_TURN: usize = 8;
-const VERIFIED_VOTES_PER_TURN: usize = 8;
+const VERIFIED_VOTES_PER_TURN: usize = 32;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
 const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
@@ -1072,37 +1072,39 @@ impl Core {
         virtual_edges.truncate(bound);
         // Only causal edges contribute to reachability. A vertex referenced
         // elsewhere in the DAG may still be unreachable from these parents.
-        let mut reachable = HashSet::new();
-        let mut visit = parents.clone();
-        while let Some(digest) = visit.pop() {
-            if reachable.insert(digest.clone()) {
-                if let Some(edges) = self.causal_edges.get(&digest) {
-                    visit.extend(edges.iter().cloned());
-                } else if formal.is_none() {
-                    // A newly selected FINISH parent can precede its Accepted
-                    // notification. Its verified header still names its causal history.
-                    if let Some(record) = self.grade_one_certificates.get(&digest) {
-                        let block = &record.block;
-                        visit.extend(
-                            block
-                                .header
-                                .parents
-                                .iter()
-                                .chain(&block.header.weak_edges)
-                                .cloned(),
-                        );
+        let weak_edges = if self.accepted.range(..round).next().is_some() {
+            let mut reachable: HashSet<&Digest> = HashSet::new();
+            let mut visit: Vec<&Digest> = parents.iter().collect();
+            while let Some(digest) = visit.pop() {
+                if reachable.insert(digest) {
+                    if let Some(edges) = self.causal_edges.get(digest) {
+                        visit.extend(edges.iter());
+                    } else if formal.is_none() {
+                        // A newly selected FINISH parent can precede its Accepted
+                        // notification. Its verified header still names its causal history.
+                        if let Some(record) = self.grade_one_certificates.get(digest) {
+                            let block = &record.block;
+                            visit.extend(
+                                block
+                                    .header
+                                    .parents
+                                    .iter()
+                                    .chain(&block.header.weak_edges),
+                            );
+                        }
                     }
                 }
             }
-        }
-        let weak_edges = self
-            .accepted
-            .range(..round)
-            .flat_map(|(_, row)| row.values())
-            .filter(|digest| !reachable.contains(*digest))
-            .take(bound)
-            .cloned()
-            .collect();
+            self.accepted
+                .range(..round)
+                .flat_map(|(_, row)| row.values())
+                .filter(|digest| !reachable.contains(*digest))
+                .take(bound)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.refresh_finish_round = formal.is_none();
         if round > self.parent_round {
             #[cfg(feature = "benchmark")]

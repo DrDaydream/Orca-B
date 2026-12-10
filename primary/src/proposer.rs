@@ -168,6 +168,23 @@ impl Proposer {
             .await;
     }
 
+    fn drain_worker_digests(&mut self) {
+        while self.payload_size < self.header_size {
+            match self.rx_workers.try_recv() {
+                Ok((digest, worker_id)) => {
+                    #[cfg(feature = "benchmark")]
+                    info!(
+                        "Benchmark proposer received batch {:?} worker {}",
+                        digest, worker_id
+                    );
+                    self.payload_size += digest.size();
+                    self.digests.push((digest, worker_id));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     async fn make_header(&mut self) {
         // Make a new header.
         let header = Header::new(
@@ -227,6 +244,9 @@ impl Proposer {
                     self.last_weak_edges.clear();
                     self.last_virtual_edges.clear();
                 } else {
+                    // Drain any immediately ready batch digests before sealing so
+                    // batches arriving alongside parent completion don't wait an extra round.
+                    self.drain_worker_digests();
                     // Make a new header.
                     self.make_header().await;
                     self.payload_size = 0;
@@ -258,6 +278,7 @@ impl Proposer {
                     info!("Benchmark proposer received batch {:?} worker {}", digest, worker_id);
                     self.payload_size += digest.size();
                     self.digests.push((digest, worker_id));
+                    self.drain_worker_digests();
                 }
                 () = &mut timer, if !timer_expired => {
                     // Nothing to do.
