@@ -30,7 +30,8 @@ pub struct Store {
     channel: Sender<StoreCommand>,
 }
 
-const STORE_CHANNEL_CAPACITY: usize = 10_000;
+const WORKER_STORE_CHANNEL_CAPACITY: usize = 100;
+const PRIMARY_STORE_CHANNEL_CAPACITY: usize = 200;
 
 impl Store {
     /// Test-only actor injection for controlling storage acknowledgements.
@@ -41,7 +42,11 @@ impl Store {
 
     pub fn new(path: &str) -> StoreResult<Self> {
         let db = rocksdb::DB::open_default(path)?;
-        Self::spawn(db, rocksdb::WriteOptions::default())
+        Self::spawn(
+            db,
+            rocksdb::WriteOptions::default(),
+            WORKER_STORE_CHANNEL_CAPACITY,
+        )
     }
 
     /// Primary store keeps WAL enabled while absorbing flush bursts without
@@ -58,6 +63,7 @@ impl Store {
         Self::spawn(
             rocksdb::DB::open(&options, path)?,
             rocksdb::WriteOptions::default(),
+            PRIMARY_STORE_CHANNEL_CAPACITY,
         )
     }
 
@@ -82,12 +88,20 @@ impl Store {
         options.set_blob_compression_type(rocksdb::DBCompressionType::None);
         let mut write_opts = rocksdb::WriteOptions::default();
         write_opts.disable_wal(true);
-        Self::spawn(rocksdb::DB::open(&options, path)?, write_opts)
+        Self::spawn(
+            rocksdb::DB::open(&options, path)?,
+            write_opts,
+            WORKER_STORE_CHANNEL_CAPACITY,
+        )
     }
 
-    fn spawn(db: rocksdb::DB, write_opts: rocksdb::WriteOptions) -> StoreResult<Self> {
+    fn spawn(
+        db: rocksdb::DB,
+        write_opts: rocksdb::WriteOptions,
+        channel_capacity: usize,
+    ) -> StoreResult<Self> {
         let mut obligations = ReadWaiters::new();
-        let (tx, mut rx) = channel(STORE_CHANNEL_CAPACITY);
+        let (tx, mut rx) = channel(channel_capacity);
         // RocksDB reads, writes, and compactions may block. Keep FIFO ordering
         // on a dedicated blocking worker without stalling Tokio reactor tasks.
         tokio::task::spawn_blocking(move || {
