@@ -27,11 +27,16 @@ use tokio::time::{sleep, Duration, Instant};
 const TIMER_RESOLUTION: u64 = 1_000;
 /// Upper bound (in ms) before retrying a pending worker batch sync request via another peer.
 const BATCH_SYNC_RETRY_DELAY: u64 = 4_000;
+/// Maximum number of overdue batches retried per 1s timer tick to avoid flooding the local worker.
+const MAX_BATCH_RETRIES_PER_TICK: usize = 64;
+/// Consecutive batch timeouts before routing new batch syncs for an author to a healthy peer.
+const AUTHOR_TIMEOUT_THRESHOLD: usize = 2;
 
 struct BatchSyncRequest {
     round: Round,
     author: PublicKey,
     last_sent_ms: u128,
+    recovery: bool,
 }
 
 /// The commands that can be sent to the `Waiter`.
@@ -328,6 +333,8 @@ pub struct HeaderWaiter {
     virtual_requests: HashMap<Digest, (Round, u128)>,
     // The same digest on a different worker needs a separate availability receipt.
     batch_requests: HashMap<(Digest, WorkerId), BatchSyncRequest>,
+    /// Tracks authors whose batches have repeatedly timed out so retries/new requests avoid them.
+    author_timeouts: HashMap<PublicKey, usize>,
     /// List of digests (either certificates, headers or tx batch) that are waiting
     /// to be processed. Their processing will resume when we get all their dependencies.
     pending: HashMap<Digest, (Round, PublicKey, Sender<()>, bool)>,
@@ -393,6 +400,7 @@ impl HeaderWaiter {
                 parent_requests: HashMap::new(),
                 virtual_requests: HashMap::new(),
                 batch_requests: HashMap::new(),
+                author_timeouts: HashMap::new(),
                 pending: HashMap::new(),
             }
             .run()
@@ -512,6 +520,18 @@ impl HeaderWaiter {
 
     fn pick_batch_retry_target(&self, author: PublicKey) -> PublicKey {
         let others = self.committee.others_primaries(&self.name);
+        let healthy: Vec<PublicKey> = others
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| {
+                *name != author
+                    && self.author_timeouts.get(name).copied().unwrap_or(0)
+                        < AUTHOR_TIMEOUT_THRESHOLD
+            })
+            .collect();
+        if let Some(&picked) = healthy.choose(&mut rand::thread_rng()) {
+            return picked;
+        }
         let alternatives: Vec<PublicKey> = others
             .iter()
             .map(|(name, _)| *name)
@@ -593,18 +613,33 @@ impl HeaderWaiter {
                             let mut requires_sync = HashMap::new();
                             for (digest, worker_id) in still_missing {
                                 self.batch_requests.entry((digest.clone(), worker_id))
-                                    .and_modify(|req| req.round = round.max(req.round))
+                                    .and_modify(|req| {
+                                        req.round = round.max(req.round);
+                                        req.recovery |= recovery;
+                                    })
                                     .or_insert_with(|| {
                                         requires_sync.entry(worker_id).or_insert_with(Vec::new).push(digest);
                                         BatchSyncRequest {
                                             round,
                                             author,
                                             last_sent_ms: now,
+                                            recovery,
                                         }
                                     });
                             }
+                            let initial_target = if self
+                                .author_timeouts
+                                .get(&author)
+                                .copied()
+                                .unwrap_or(0)
+                                >= AUTHOR_TIMEOUT_THRESHOLD
+                            {
+                                self.pick_batch_retry_target(author)
+                            } else {
+                                author
+                            };
                             for (worker_id, digests) in requires_sync {
-                                self.send_worker_sync(worker_id, digests, author, round).await;
+                                self.send_worker_sync(worker_id, digests, initial_target, round).await;
                             }
                         }
                         WaiterMessage::Committed(blocks) => {
@@ -675,6 +710,7 @@ impl HeaderWaiter {
                 Some(result) = waiting.next() => match result {
                     Ok(Some(header)) => {
                         let _ = self.pending.remove(&header.id);
+                        self.author_timeouts.remove(&header.author);
                         for (digest, &worker_id) in &header.payload {
                             self.batch_requests.remove(&(digest.clone(), worker_id));
                         }
@@ -743,16 +779,24 @@ impl HeaderWaiter {
                     }
                     self.worker_handlers.retain(|_, handlers| !handlers.is_empty());
 
-                    // Retry overdue worker batch sync requests via another committee peer.
+                    // Retry overdue worker batch sync requests via another committee peer,
+                    // prioritizing consensus recovery batches and the highest rounds first so
+                    // lagging nodes can catch up to the live tip before backfilling old rounds.
                     let batch_retry_delay = self.sync_retry_delay.min(BATCH_SYNC_RETRY_DELAY) as u128;
-                    let due_batches: Vec<(Digest, WorkerId, Round, PublicKey)> = self
+                    let mut due_batches: Vec<(Digest, WorkerId, Round, PublicKey, bool)> = self
                         .batch_requests
                         .iter()
                         .filter(|(_, req)| req.last_sent_ms + batch_retry_delay <= now)
-                        .map(|((digest, worker_id), req)| (digest.clone(), *worker_id, req.round, req.author))
+                        .map(|((digest, worker_id), req)| {
+                            (digest.clone(), *worker_id, req.round, req.author, req.recovery)
+                        })
                         .collect();
+                    due_batches.sort_unstable_by(|a, b| {
+                        b.4.cmp(&a.4).then_with(|| b.2.cmp(&a.2))
+                    });
                     let mut retry_batches: HashMap<(WorkerId, PublicKey), (Round, Vec<Digest>)> = HashMap::new();
-                    for (digest, worker_id, round, author) in due_batches {
+                    let mut scheduled_retries = 0usize;
+                    for (digest, worker_id, round, author, _) in due_batches {
                         let already_available = if let Some(cache) = &self.receipts {
                             cache.contains(&digest, worker_id)
                         } else {
@@ -767,9 +811,15 @@ impl HeaderWaiter {
                             self.batch_requests.remove(&(digest, worker_id));
                             continue;
                         }
+                        if scheduled_retries >= MAX_BATCH_RETRIES_PER_TICK {
+                            break;
+                        }
+                        scheduled_retries += 1;
                         if let Some(req) = self.batch_requests.get_mut(&(digest.clone(), worker_id)) {
                             req.last_sent_ms = now;
                         }
+                        let timeouts = self.author_timeouts.entry(author).or_insert(0);
+                        *timeouts = (*timeouts + 1).min(10);
                         let entry = retry_batches
                             .entry((worker_id, author))
                             .or_insert_with(|| (round, Vec::new()));

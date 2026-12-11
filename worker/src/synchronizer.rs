@@ -1,5 +1,5 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::worker::{Round, WorkerMessage};
+use crate::worker::{Round, SerializedBatchDigestMessage, WorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
 use crypto::{Digest, PublicKey};
@@ -7,7 +7,7 @@ use futures::stream::futures_unordered::FuturesUnordered;
 use futures::stream::StreamExt as _;
 use log::{debug, error};
 use network::SimpleSender;
-use primary::PrimaryWorkerMessage;
+use primary::{PrimaryWorkerMessage, WorkerPrimaryMessage};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::{Store, StoreError};
@@ -40,6 +40,8 @@ pub struct Synchronizer {
     sync_retry_nodes: usize,
     /// Input channel to receive the commands from the primary.
     rx_message: Receiver<PrimaryWorkerMessage>,
+    /// Optional channel back to the primary connector to re-notify already-stored batches.
+    tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
     /// A network sender to send requests to the other workers.
     network: SimpleSender,
     /// Loosely keep track of the primary's round number (only used for cleanup).
@@ -51,6 +53,7 @@ pub struct Synchronizer {
 }
 
 impl Synchronizer {
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: PublicKey,
@@ -62,6 +65,56 @@ impl Synchronizer {
         sync_retry_nodes: usize,
         rx_message: Receiver<PrimaryWorkerMessage>,
     ) {
+        Self::spawn_inner(
+            name,
+            id,
+            committee,
+            store,
+            gc_depth,
+            sync_retry_delay,
+            sync_retry_nodes,
+            rx_message,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_primary(
+        name: PublicKey,
+        id: WorkerId,
+        committee: Committee,
+        store: Store,
+        gc_depth: Round,
+        sync_retry_delay: u64,
+        sync_retry_nodes: usize,
+        rx_message: Receiver<PrimaryWorkerMessage>,
+        tx_primary: Sender<SerializedBatchDigestMessage>,
+    ) {
+        Self::spawn_inner(
+            name,
+            id,
+            committee,
+            store,
+            gc_depth,
+            sync_retry_delay,
+            sync_retry_nodes,
+            rx_message,
+            Some(tx_primary),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
+        name: PublicKey,
+        id: WorkerId,
+        committee: Committee,
+        store: Store,
+        gc_depth: Round,
+        sync_retry_delay: u64,
+        sync_retry_nodes: usize,
+        rx_message: Receiver<PrimaryWorkerMessage>,
+        tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
+    ) {
         tokio::spawn(async move {
             Self {
                 name,
@@ -72,6 +125,7 @@ impl Synchronizer {
                 sync_retry_delay,
                 sync_retry_nodes,
                 rx_message,
+                tx_primary,
                 network: SimpleSender::new(),
                 round: Round::default(),
                 pending: HashMap::new(),
@@ -116,8 +170,11 @@ impl Synchronizer {
 
                         let mut missing = Vec::new();
                         for digest in digests {
-                            // Ensure we do not send twice the same sync request.
-                            if self.pending.contains_key(&digest) {
+                            // If we are already waiting for this digest, forward the primary's
+                            // retry immediately to the new target instead of swallowing it.
+                            if let Some((_, _, timestamp)) = self.pending.get_mut(&digest) {
+                                *timestamp = now;
+                                missing.push(digest);
                                 continue;
                             }
 
@@ -128,7 +185,16 @@ impl Synchronizer {
                                     debug!("Requesting sync for batch {}", digest);
                                 },
                                 Ok(Some(_)) => {
-                                    // The batch arrived in the meantime: no need to request it.
+                                    // The batch is already persisted locally; re-notify the primary
+                                    // so HeaderWaiter cannot stay stuck if an earlier OthersBatch
+                                    // notification was missed or dropped.
+                                    if let Some(tx_primary) = &self.tx_primary {
+                                        let ack = WorkerPrimaryMessage::OthersBatch(digest, self.id);
+                                        let serialized = bincode::serialize(&ack)
+                                            .expect("Failed to serialize OthersBatch notification");
+                                        let _ = tx_primary.send(serialized).await;
+                                    }
+                                    continue;
                                 },
                                 Err(e) => {
                                     error!("{}", e);
@@ -142,6 +208,10 @@ impl Synchronizer {
                             let fut = Self::waiter(digest.clone(), self.store.clone(), deliver, rx_cancel);
                             waiting.push(fut);
                             self.pending.insert(digest, (self.round, tx_cancel, now));
+                        }
+
+                        if missing.is_empty() {
+                            continue;
                         }
 
                         // Send sync request to a single node. If this fails, we will send it
@@ -200,10 +270,12 @@ impl Synchronizer {
                         .expect("Failed to measure time")
                         .as_millis();
 
+                    let retry_delay = self.sync_retry_delay.min(3_000) as u128;
                     let mut retry = Vec::new();
-                    for (digest, (_, _, timestamp)) in &self.pending {
-                        if timestamp + (self.sync_retry_delay as u128) < now {
+                    for (digest, (_, _, timestamp)) in self.pending.iter_mut() {
+                        if *timestamp + retry_delay < now {
                             debug!("Requesting sync for batch {} (retry)", digest);
+                            *timestamp = now;
                             retry.push(digest.clone());
                         }
                     }

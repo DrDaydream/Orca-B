@@ -80,7 +80,11 @@ impl Harness {
                 committed_markers: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
+                missing_retry_at: HashMap::new(),
+                edge_retry_at: HashMap::new(),
                 awaiting_payload: HashMap::new(),
+                leader_history: HashMap::new(),
+                leader_history_order: VecDeque::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -2478,7 +2482,10 @@ async fn metadata_arrival_suppresses_redundant_proposal_repair_while_awaiting_pa
     // Authenticated metadata arrives (header is now in HeaderWaiter awaiting local worker batches).
     h.supply_metadata(&p.header).await;
     assert!(!h.core.missing_proposals.contains_key(&digest));
-    assert_eq!(h.core.awaiting_payload.get(&digest), Some(&p.header.round));
+    assert_eq!(
+        h.core.awaiting_payload.get(&digest).map(|hdr| hdr.round),
+        Some(p.header.round)
+    );
 
     // Additional votes and repair retries must buffer votes without re-requesting the header.
     h.core.process_grbc_vote(echoes[2].clone()).await.unwrap();
@@ -2585,4 +2592,78 @@ async fn historical_weak_edge_hits_position_history_without_recursive_disk_reads
     );
     assert!(h.core.pending_headers.is_empty());
     assert!(h.core.proposal_headers.contains_key(&r3.header.id));
+}
+
+#[tokio::test]
+async fn retry_edge_metadata_skips_awaiting_payload_and_respects_cooldown() {
+    let mut h = Harness::new("edge_retry_skip_awaiting", 0);
+    let r1: Vec<_> = crate::common::headers()
+        .into_iter()
+        .take(3)
+        .map(|header| Proposal { header })
+        .collect();
+    // Put r1[0] into awaiting_payload (authenticated header already local, waiting on worker batch),
+    // and leave r1[1] completely missing so r2 must wait on r1[1].
+    let mut r2 = proposal();
+    r2.header.round = 2;
+    r2.header.parents = r1.iter().map(|p| p.block().digest()).collect();
+    resign(&mut r2);
+
+    h.core.process_proposal(r2.clone()).await.unwrap();
+    // Simulate parent disk reads finishing with miss for r1[0] and r1[1], while r1[0] is in awaiting_payload.
+    h.core.scheduled_parent_reads.clear();
+    h.core
+        .awaiting_payload
+        .insert(r1[0].block().digest(), r1[0].header.clone());
+    h.core.cancel_handlers.clear();
+
+    h.core.retry_edge_metadata();
+    let first_burst = h.core.cancel_handlers.get(&2).map_or(0, Vec::len);
+    assert!(first_burst > 0, "Missing non-awaiting parent must be requested");
+    assert!(
+        !h.core.edge_retry_at.contains_key(&r1[0].block().digest()),
+        "Digest already in awaiting_payload must not be retried via edge metadata repair"
+    );
+    assert!(h.core.edge_retry_at.contains_key(&r1[1].block().digest()));
+
+    // Immediate second tick within cooldown must not send duplicate requests.
+    h.core.retry_edge_metadata();
+    assert_eq!(
+        h.core.cancel_handlers.get(&2).map_or(0, Vec::len),
+        first_burst
+    );
+}
+
+#[tokio::test]
+async fn leader_request_falls_back_to_leader_history_after_gc() {
+    let mut h = Harness::new("leader_history_after_gc", 0);
+    let p = proposal();
+    let digest = p.block().digest();
+    let author = p.header.author;
+    let round = p.header.round;
+    h.core.process_proposal(p.clone()).await.unwrap();
+    for vote in votes(&p.header, GrbcPhase::Ready).into_iter().skip(1).take(2) {
+        h.core.process_grbc_vote(vote).await.unwrap();
+    }
+
+    // Advance GC well past round 1 so proposal_headers and grade_one_certificates are purged.
+    h.core
+        .consensus_round
+        .store(h.core.gc_depth + 10, Ordering::Relaxed);
+    h.core.cleanup();
+    assert!(h.core.proposal_headers.is_empty());
+    assert!(h.core.grade_one_certificates.is_empty());
+
+    let requestor = keys()[1].0;
+    h.core
+        .process_leader_request(round, author, requestor)
+        .await
+        .unwrap();
+    match h._repairs.try_recv().unwrap() {
+        crate::helper::RepairRequest::Proposals(digests, to) => {
+            assert_eq!(digests, vec![digest]);
+            assert_eq!(to, requestor);
+        }
+        _ => panic!("Expected historical leader RepairRequest::Proposals"),
+    }
 }

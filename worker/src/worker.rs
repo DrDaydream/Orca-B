@@ -73,7 +73,7 @@ impl Worker {
         // Spawn all worker tasks.
         let (tx_primary, rx_primary) = channel(CHANNEL_CAPACITY);
         let (tx_batch_silent, rx_batch_silent) = watch::channel((Round::default(), false));
-        worker.handle_primary_messages(tx_batch_silent);
+        worker.handle_primary_messages(tx_batch_silent, tx_primary.clone());
         worker.handle_clients_transactions(tx_primary.clone(), rx_batch_silent);
         worker.handle_workers_messages(tx_primary);
 
@@ -101,7 +101,11 @@ impl Worker {
     }
 
     /// Spawn all tasks responsible to handle messages from our primary.
-    fn handle_primary_messages(&self, tx_batch_silent: watch::Sender<(Round, bool)>) {
+    fn handle_primary_messages(
+        &self,
+        tx_batch_silent: watch::Sender<(Round, bool)>,
+        tx_primary: Sender<SerializedBatchDigestMessage>,
+    ) {
         let (tx_synchronizer, rx_synchronizer) = channel(CHANNEL_CAPACITY);
 
         // Receive incoming messages from our primary.
@@ -122,7 +126,7 @@ impl Worker {
 
         // The `Synchronizer` is responsible to keep the worker in sync with the others. It handles the commands
         // it receives from the primary (which are mainly notifications that we are out of sync).
-        Synchronizer::spawn(
+        Synchronizer::spawn_with_primary(
             self.name,
             self.id,
             self.committee.clone(),
@@ -131,6 +135,7 @@ impl Worker {
             self.parameters.sync_retry_delay,
             self.parameters.sync_retry_nodes,
             /* rx_message */ rx_synchronizer,
+            tx_primary,
         );
 
         info!(

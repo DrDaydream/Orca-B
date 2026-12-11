@@ -714,9 +714,12 @@ struct WorkerReceiverHandler {
 impl MessageHandler for WorkerReceiverHandler {
     async fn dispatch(
         &self,
-        _writer: &mut Writer,
+        writer: &mut Writer,
         serialized: Bytes,
     ) -> Result<(), Box<dyn Error>> {
+        // Acknowledge so worker's ReliableSender can complete delivery.
+        let _ = writer.send(Bytes::from("Ack")).await;
+
         // Deserialize and parse the message.
         match decode_frame(&serialized)? {
             WorkerPrimaryMessage::OurBatch(digest, worker_id) => self

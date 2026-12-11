@@ -21,6 +21,7 @@ use crypto::Hash as _;
 use crypto::{Digest, PublicKey, SignatureService, SignatureVerifier};
 use log::{debug, error, warn};
 use network::{CancelHandler, ReliableSender};
+use rand::seq::SliceRandom as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,6 +44,13 @@ const VERIFIED_VOTES_PER_TURN: usize = 32;
 // Unverified arrivals may defer repair only for a bounded time after the first
 // authenticated vote. Repeated arrivals/votes cannot extend this deadline.
 const PROPOSAL_REPAIR_GRACE: Duration = Duration::from_secs(2);
+/// Max random peers queried when broadcasting a repair request (`peer == None`).
+/// Preserves full 3-peer fanout on 4-node tests while preventing 19x storms on 20-node clusters.
+const REPAIR_FANOUT: usize = 3;
+/// Per-digest cooldown between repeated repair broadcasts.
+const REPAIR_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+/// Bounded historical leader index retained across `gc_depth` for late ABA leader recovery.
+const LEADER_HISTORY_CAPACITY: usize = 4_096;
 
 #[derive(Default)]
 struct SavedVotes {
@@ -132,9 +140,17 @@ pub struct Core {
     committed_markers: HashMap<Digest, Round>,
     deferred_vote_blocks: usize,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
+    /// Per-digest timestamp of the last broadcast retry for `missing_proposals`.
+    missing_retry_at: HashMap<Digest, Instant>,
+    /// Per-digest timestamp of the last broadcast retry for `metadata_waiters`.
+    edge_retry_at: HashMap<Digest, Instant>,
     /// Authenticated headers already handed to `HeaderWaiter` for worker batch sync.
-    /// Prevents redundant `CertificatesRequest` storms while waiting on local worker receipts.
-    awaiting_payload: HashMap<Digest, Round>,
+    /// Prevents redundant `CertificatesRequest` storms and enables certified fast-forward.
+    awaiting_payload: HashMap<Digest, Header>,
+    /// Bounded historical index of `(round, author) -> block_digests` retained across `gc_round`
+    /// so peers lagging beyond `gc_depth` can still recover historical leaders.
+    leader_history: HashMap<(Round, PublicKey), Vec<Digest>>,
+    leader_history_order: VecDeque<(Round, PublicKey)>,
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
     accepted: BTreeMap<Round, BTreeMap<PublicKey, Digest>>,
@@ -227,7 +243,11 @@ impl Core {
                 committed_markers: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
+                missing_retry_at: HashMap::new(),
+                edge_retry_at: HashMap::new(),
                 awaiting_payload: HashMap::new(),
+                leader_history: HashMap::new(),
+                leader_history_order: VecDeque::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -288,6 +308,7 @@ impl Core {
             self.observed_round_authors
                 .insert((header.round, header.author));
         }
+        self.record_leader_history(header.round, header.author, block_digest.clone(), false);
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
             self.awaiting_payload.remove(&block_digest);
             self.synchronizer.edges.finish_recovery(&block_digest);
@@ -303,11 +324,13 @@ impl Core {
         }
         if stored {
             self.missing_proposals.remove(&block_digest);
+            self.missing_retry_at.remove(&block_digest);
             self.awaiting_payload.remove(&block_digest);
         } else if header.round >= self.gc_round {
             self.awaiting_payload
-                .insert(block_digest.clone(), header.round);
+                .insert(block_digest.clone(), header.clone());
             self.missing_proposals.remove(&block_digest);
+            self.missing_retry_at.remove(&block_digest);
         }
         if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
             pending.stored |= stored;
@@ -386,7 +409,9 @@ impl Core {
             for vote in votes {
                 // Arrival resolves this header ID, including repair requests
                 // created by signed votes with inconsistent round/origin fields.
-                self.missing_proposals.remove(&vote.block_digest());
+                let vote_digest = vote.block_digest();
+                self.missing_proposals.remove(&vote_digest);
+                self.missing_retry_at.remove(&vote_digest);
                 // Invalid buffered metadata must not crash the primary or discard
                 // the remaining valid votes in the same queue.
                 if let Err(error) = self.record_vote(&vote) {
@@ -664,6 +689,35 @@ impl Core {
         Ok(())
     }
 
+    fn record_leader_history(
+        &mut self,
+        round: Round,
+        author: PublicKey,
+        digest: Digest,
+        fix_unique: bool,
+    ) {
+        if round == 0 {
+            return;
+        }
+        let key = (round, author);
+        if let Some(existing) = self.leader_history.get_mut(&key) {
+            if fix_unique {
+                existing.clear();
+                existing.push(digest);
+            } else if !existing.contains(&digest) && existing.len() < 4 {
+                existing.push(digest);
+            }
+            return;
+        }
+        self.leader_history.insert(key, vec![digest]);
+        self.leader_history_order.push_back(key);
+        if self.leader_history_order.len() > LEADER_HISTORY_CAPACITY {
+            if let Some(oldest) = self.leader_history_order.pop_front() {
+                self.leader_history.remove(&oldest);
+            }
+        }
+    }
+
     async fn process_leader_request(
         &mut self,
         round: Round,
@@ -673,7 +727,7 @@ impl Core {
         if self.committee.primary(&requestor).is_err() {
             return Ok(());
         }
-        let digests: Vec<_> = self
+        let mut digests: Vec<_> = self
             .leader_headers(round, leader)
             .into_iter()
             .map(|header| {
@@ -684,6 +738,11 @@ impl Core {
                 .digest()
             })
             .collect();
+        if digests.is_empty() {
+            if let Some(historical) = self.leader_history.get(&(round, leader)) {
+                digests = historical.clone();
+            }
+        }
         if !digests.is_empty() {
             // The requestor retries leader recovery while the header is missing.
             match self
@@ -832,7 +891,7 @@ impl Core {
             };
             if first && !self.in_flight.contains(&digest) {
                 // A correct voter already has the authenticated header. Try it
-                // first; the existing retry path still queries every peer.
+                // first; the existing retry path queries a bounded peer subset.
                 self.request_proposals(vec![digest], vote.round, Some(vote.author));
             }
             return Ok(());
@@ -932,6 +991,7 @@ impl Core {
             self.observed_round_authors
                 .insert((header.round, header.author));
         }
+        self.record_leader_history(header.round, header.author, digest.clone(), true);
         self.grade_one_certificates
             .insert(digest, DeliveredGradeOne { block, sequence });
         if header.round == self.parent_round {
@@ -987,13 +1047,17 @@ impl Core {
         round: Round,
         peer: Option<PublicKey>,
     ) {
-        let addresses = self
+        let mut addresses: Vec<_> = self
             .committee
             .others_primaries(&self.name)
             .iter()
             .filter(|(name, _)| peer.map_or(true, |peer| peer == *name))
             .map(|(_, authority)| authority.primary_to_primary)
             .collect();
+        if peer.is_none() && addresses.len() > REPAIR_FANOUT {
+            addresses.shuffle(&mut rand::thread_rng());
+            addresses.truncate(REPAIR_FANOUT);
+        }
         let bytes = bincode::serialize(&message).expect("Failed to serialize proposal request");
         // The request is retried by its originating protocol timer.
         let (handlers, _) = try_broadcast(&mut self.network, addresses, Bytes::from(bytes));
@@ -1318,10 +1382,13 @@ impl Core {
     }
 
     fn retry_edge_metadata(&mut self) {
+        let now = Instant::now();
         let mut due = HashMap::<Round, Vec<Digest>>::new();
         for (digest, waiters) in &self.metadata_waiters {
-            if self.pending_headers.contains_key(digest) {
-                // Its signed body is already local and waiting on its own edges.
+            if self.pending_headers.contains_key(digest)
+                || self.awaiting_payload.contains_key(digest)
+            {
+                // Its signed body is already local (either waiting on its own edges or on worker payload).
                 continue;
             }
             if waiters
@@ -1332,6 +1399,13 @@ impl Core {
             }
             if self.scheduled_parent_reads.contains(digest) {
                 // A disk miss schedules the first network request on completion.
+                continue;
+            }
+            if self
+                .edge_retry_at
+                .get(digest)
+                .map_or(false, |last| last.elapsed() < REPAIR_RETRY_COOLDOWN)
+            {
                 continue;
             }
             if let Some(round) = waiters
@@ -1345,6 +1419,9 @@ impl Core {
         }
         for (round, mut digests) in due {
             digests.sort_unstable();
+            for digest in &digests {
+                self.edge_retry_at.insert(digest.clone(), now);
+            }
             for chunk in digests.chunks(128) {
                 self.request_proposals(chunk.to_vec(), round, None);
             }
@@ -1352,16 +1429,29 @@ impl Core {
     }
 
     async fn retry_missing_proposals(&mut self) {
-        let pending: Vec<_> = self
-            .missing_proposals
-            .iter()
-            .filter(|(digest, (_, since))| {
-                since.elapsed() >= PROPOSAL_REPAIR_GRACE || !self.in_flight.contains(digest)
-            })
-            .map(|(digest, (round, _))| (digest.clone(), *round))
-            .collect();
-        for (digest, round) in pending {
-            self.request_proposals(vec![digest], round, None);
+        let now = Instant::now();
+        let mut by_round = HashMap::<Round, Vec<Digest>>::new();
+        for (digest, (round, since)) in &self.missing_proposals {
+            if since.elapsed() < PROPOSAL_REPAIR_GRACE && self.in_flight.contains(digest) {
+                continue;
+            }
+            if self
+                .missing_retry_at
+                .get(digest)
+                .map_or(false, |last| last.elapsed() < REPAIR_RETRY_COOLDOWN)
+            {
+                continue;
+            }
+            by_round.entry(*round).or_default().push(digest.clone());
+        }
+        for (round, mut digests) in by_round {
+            digests.sort_unstable();
+            for digest in &digests {
+                self.missing_retry_at.insert(digest.clone(), now);
+            }
+            for chunk in digests.chunks(128) {
+                self.request_proposals(chunk.to_vec(), round, None);
+            }
         }
     }
 
@@ -1487,6 +1577,7 @@ impl Core {
         });
         edges.clean(oldest, &pinned, &self.metadata_waiters);
         let waiters = &self.metadata_waiters;
+        self.edge_retry_at.retain(|digest, _| waiters.contains_key(digest));
         let scheduled = &mut self.scheduled_parent_reads;
         self.queued_parent_reads.retain(|digest| {
             if waiters.contains_key(digest) {
@@ -1518,7 +1609,12 @@ impl Core {
             .retain(|id, _| headers.contains_key(id));
         self.missing_proposals
             .retain(|_, (round, _)| *round >= gc_round);
-        self.awaiting_payload.retain(|_, round| *round >= gc_round);
+        let missing_proposals = &self.missing_proposals;
+        self.missing_retry_at.retain(|digest, last| {
+            missing_proposals.contains_key(digest) || last.elapsed() < REPAIR_RETRY_COOLDOWN
+        });
+        self.awaiting_payload
+            .retain(|_, header| header.round >= gc_round);
         self.committed_markers.retain(|_, round| *round >= gc_round);
         self.local_votes
             .retain(|_, saved| saved.votes.first().map_or(false, |v| v.round >= gc_round));
