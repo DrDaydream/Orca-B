@@ -2,10 +2,11 @@
 use crate::messages::worker_batch_key;
 use config::WorkerId;
 use crypto::Digest;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use store::Store;
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::oneshot;
 
 const RECEIPT_CACHE_CAPACITY: usize = 131_072;
 const MAX_RECEIPT_WRITE_BATCH: usize = 64;
@@ -14,6 +15,7 @@ const MAX_RECEIPT_WRITE_BATCH: usize = 64;
 struct ReceiptCacheState {
     entries: HashSet<(Digest, WorkerId)>,
     order: VecDeque<(Digest, WorkerId)>,
+    waiters: HashMap<(Digest, WorkerId), Vec<oneshot::Sender<()>>>,
 }
 
 /// Bounded in-memory cache of local worker availability receipts persisted to `Store`.
@@ -28,17 +30,57 @@ impl ReceiptCache {
     }
 
     pub(crate) fn insert_many(&self, keys: impl IntoIterator<Item = (Digest, WorkerId)>) {
-        let mut guard = self.0.write().expect("ReceiptCache lock poisoned");
-        for key in keys {
-            if guard.entries.insert(key.clone()) {
-                guard.order.push_back(key);
-                if guard.order.len() > RECEIPT_CACHE_CAPACITY {
-                    if let Some(oldest) = guard.order.pop_front() {
-                        guard.entries.remove(&oldest);
+        let mut notify = Vec::new();
+        {
+            let mut guard = self.0.write().expect("ReceiptCache lock poisoned");
+            for key in keys {
+                if let Some(senders) = guard.waiters.remove(&key) {
+                    notify.extend(senders);
+                }
+                if guard.entries.insert(key.clone()) {
+                    guard.order.push_back(key);
+                    if guard.order.len() > RECEIPT_CACHE_CAPACITY {
+                        if let Some(oldest) = guard.order.pop_front() {
+                            guard.entries.remove(&oldest);
+                        }
                     }
                 }
             }
         }
+        for sender in notify {
+            let _ = sender.send(());
+        }
+    }
+
+    pub(crate) fn contains(&self, digest: &Digest, worker_id: WorkerId) -> bool {
+        let guard = self.0.read().expect("ReceiptCache lock poisoned");
+        guard.entries.contains(&(digest.clone(), worker_id))
+    }
+
+    /// Subscribe to in-memory arrival of a local worker receipt. Returns `None`
+    /// immediately if the receipt is already present in the cache.
+    pub(crate) fn subscribe(
+        &self,
+        digest: Digest,
+        worker_id: WorkerId,
+    ) -> Option<oneshot::Receiver<()>> {
+        let mut guard = self.0.write().expect("ReceiptCache lock poisoned");
+        let key = (digest, worker_id);
+        if guard.entries.contains(&key) {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        guard.waiters.entry(key).or_default().push(tx);
+        Some(rx)
+    }
+
+    /// Drop waiter registrations whose `HeaderWaiter` futures were cancelled by GC or commit.
+    pub(crate) fn prune_closed_waiters(&self) {
+        let mut guard = self.0.write().expect("ReceiptCache lock poisoned");
+        guard.waiters.retain(|_, senders| {
+            senders.retain(|sender| !sender.is_closed());
+            !senders.is_empty()
+        });
     }
 
     pub(crate) fn missing_keys(

@@ -262,8 +262,16 @@ impl Proposer {
         self.last_virtual_edges = virtual_edges;
     }
 
+    fn max_batches_per_header(&self) -> usize {
+        if self.header_size == 0 {
+            return usize::MAX;
+        }
+        self.header_size.saturating_add(31) / 32
+    }
+
     fn drain_worker_digests(&mut self) {
-        while self.payload_size < self.header_size {
+        let cap = self.max_batches_per_header();
+        while self.payload_size < self.header_size && self.digests.len() < cap {
             match self.rx_workers.try_recv() {
                 Ok((digest, worker_id)) => {
                     #[cfg(feature = "benchmark")]
@@ -280,11 +288,17 @@ impl Proposer {
     }
 
     async fn make_header(&mut self) {
+        // Cap each header's payload at `header_size` so a transient stall cannot
+        // snowball into oversized headers with dozens of missing-batch dependencies.
+        let take = self.digests.len().min(self.max_batches_per_header());
+        let batch: Vec<_> = self.digests.drain(..take).collect();
+        self.payload_size = self.digests.iter().map(|(d, _)| d.size()).sum();
+
         // Make a new header.
         let header = Header::new(
             self.name,
             self.round,
-            self.digests.drain(..).collect(),
+            batch.into_iter().collect(),
             self.last_parents.drain(..).collect(),
             self.last_weak_edges.drain(..).collect(),
             self.last_virtual_edges.drain(..).collect(),
@@ -373,7 +387,6 @@ impl Proposer {
                     self.drain_worker_digests();
                     // Make a new header.
                     self.make_header().await;
-                    self.payload_size = 0;
                 }
 
                 waiting_for_leader = false;
@@ -390,7 +403,7 @@ impl Proposer {
                         self.apply_parents(parents, weak_edges, virtual_edges, round).await;
                     }
                 }
-                Some((digest, worker_id)) = self.rx_workers.recv() => {
+                Some((digest, worker_id)) = self.rx_workers.recv(), if self.digests.len() < self.max_batches_per_header().saturating_mul(4) => {
                     #[cfg(feature = "benchmark")]
                     info!("Benchmark proposer received batch {:?} worker {}", digest, worker_id);
                     self.payload_size += digest.size();

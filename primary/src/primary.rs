@@ -477,10 +477,10 @@ impl Primary {
         GarbageCollector::spawn(&name, &committee, rx_cleanup);
 
         // Only other authors' digests feed the worker availability store.
-        PayloadReceiver::spawn_with_cache(store.clone(), rx_others_digests, receipts);
+        PayloadReceiver::spawn_with_cache(store.clone(), rx_others_digests, receipts.clone());
 
         // Resume a header when all its local worker receipts arrive.
-        HeaderWaiter::spawn(
+        HeaderWaiter::spawn_with_receipts(
             name,
             committee.clone(),
             store.clone(),
@@ -490,6 +490,7 @@ impl Primary {
             parameters.sync_retry_nodes,
             /* rx_synchronizer */ rx_sync_headers,
             /* tx_core */ tx_headers_loopback,
+            Some(receipts),
         );
 
         // When the `Core` collects enough parent certificates, the `Proposer` generates a new header with new batch

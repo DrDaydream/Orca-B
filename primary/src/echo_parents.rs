@@ -10,9 +10,15 @@ struct MissingFinish {
     historical_header: Option<Header>,
 }
 
+const FINISHED_HISTORY_CAPACITY: usize = 32_768;
+
 #[derive(Default)]
 pub(super) struct EchoParents {
     finished: HashMap<Digest, Round>,
+    /// Bounded in-memory history of locally finished blocks beyond `gc_round`,
+    /// replacing per-block `EchoParents::marker` RocksDB writes.
+    finished_history: HashSet<Digest>,
+    finished_history_order: VecDeque<Digest>,
     observed: HashMap<Digest, Round>,
     waiting: HashMap<Digest, MissingFinish>,
     remaining: HashMap<Digest, usize>,
@@ -26,6 +32,10 @@ pub(super) struct EchoParents {
 impl EchoParents {
     pub(super) fn marker(digest: &Digest) -> Vec<u8> {
         [b"orca-local-grade-two-v1/".as_ref(), digest.as_ref()].concat()
+    }
+
+    pub(super) fn is_finished(&self, digest: &Digest) -> bool {
+        self.finished.contains_key(digest) || self.finished_history.contains(digest)
     }
 
     pub(super) fn observed(&mut self, digest: Digest, round: Round) {
@@ -43,7 +53,7 @@ impl EchoParents {
         }
         let mut missing = 0;
         for parent in &header.parents {
-            if self.finished.contains_key(parent) {
+            if self.is_finished(parent) {
                 continue;
             }
             missing += 1;
@@ -71,6 +81,14 @@ impl EchoParents {
 
     pub(super) fn finish(&mut self, digest: Digest, round: Round) {
         self.finished.insert(digest.clone(), round);
+        if self.finished_history.insert(digest.clone()) {
+            self.finished_history_order.push_back(digest.clone());
+            if self.finished_history_order.len() > FINISHED_HISTORY_CAPACITY {
+                if let Some(oldest) = self.finished_history_order.pop_front() {
+                    self.finished_history.remove(&oldest);
+                }
+            }
+        }
         if let Some(waiting) = self.waiting.remove(&digest) {
             for child in waiting.children {
                 if let Some(remaining) = self.remaining.get_mut(&child) {

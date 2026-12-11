@@ -1009,12 +1009,9 @@ impl Core {
         }
         let digest = block.digest();
         self.awaiting_payload.remove(&digest);
-        let mut writes = Vec::with_capacity(2);
         if self.committed_markers.remove(&digest).is_none() {
-            writes.push((digest.to_vec(), vec![1]));
+            self.store.write(digest.to_vec(), vec![1]).await;
         }
-        writes.push((EchoParents::marker(&digest), digest.to_vec()));
-        self.store.write_batch(writes).await;
         self.echo_parents.finish(digest, block.round());
         self.echo_parents.forget_child(&block.header);
         if block.round() >= self.gc_round {

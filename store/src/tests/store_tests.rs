@@ -153,6 +153,10 @@ async fn primary_store_round_trips_values() {
     let _ = fs::remove_dir_all(&primary_path);
 
     let mut primary = Store::new_primary(&primary_path).unwrap();
-    primary.write(vec![1, 2], vec![3, 4]).await;
-    assert_eq!(primary.read(vec![1, 2]).await.unwrap(), Some(vec![3, 4]));
+    for i in 0u8..16 {
+        primary.write(vec![1, i], vec![3, i]).await;
+    }
+    for i in 0u8..16 {
+        assert_eq!(primary.read(vec![1, i]).await.unwrap(), Some(vec![3, i]));
+    }
 }

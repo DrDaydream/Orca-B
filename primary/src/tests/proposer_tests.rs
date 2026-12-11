@@ -236,3 +236,58 @@ async fn leader_aware_wait_holds_for_observed_leader_and_releases_on_arrival() {
     assert!(header.parents.contains(&leader_parent));
     assert_eq!(header.payload.get(&batch), Some(&0));
 }
+
+#[tokio::test]
+async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(8);
+    let (tx_batches, rx_batches) = channel(8);
+    let (tx_headers, mut rx_headers) = channel(8);
+
+    // header_size = 64 => max 2 batch digests (32 B each) per header.
+    Proposer::spawn(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 64,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+    );
+
+    // Queue 5 batches before proposing round 1.
+    for i in 1u8..=5 {
+        tx_batches.send((Digest([i; 32]), 0)).await.unwrap();
+    }
+
+    let h1 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h1.round, 1);
+    assert_eq!(h1.payload.len(), 2);
+
+    // Supply round-1 parents; remaining batches should flow cleanly into rounds 2 and 3.
+    tx_parents
+        .send((vec![Digest([10; 32])], Vec::new(), Vec::new(), 1))
+        .await
+        .unwrap();
+    let h2 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h2.round, 2);
+    assert_eq!(h2.payload.len(), 2);
+
+    tx_parents
+        .send((vec![Digest([11; 32])], Vec::new(), Vec::new(), 2))
+        .await
+        .unwrap();
+    let h3 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h3.round, 3);
+    assert_eq!(h3.payload.len(), 1);
+}

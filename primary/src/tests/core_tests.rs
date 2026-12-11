@@ -1094,13 +1094,14 @@ async fn committed_and_accepted_parents_count_once_but_only_local_finish_release
     }
     for (i, parent) in parents.iter().enumerate() {
         let digest = parent.block().digest();
-        let marker = h
+        assert_eq!(h.core.echo_parents.is_finished(&digest), i == 0);
+        assert!(h
             .core
             .store
             .read(EchoParents::marker(&digest))
             .await
-            .unwrap();
-        assert_eq!(marker, if i == 0 { Some(digest.to_vec()) } else { None });
+            .unwrap()
+            .is_none());
     }
     h.core.process_header(&child.header).await.unwrap();
     assert!(h.core.validated.contains(&child.header.id));
@@ -2523,13 +2524,18 @@ async fn local_votes_stay_in_memory_and_completion_writes_compact_marker() {
         .unwrap()
         .is_none());
 
-    // Completion writes a 1-byte marker instead of re-serializing the full Header/Certificate.
+    // Completion writes only the 1-byte completion marker to RocksDB; EchoParents finish
+    // tracking stays in memory without writing EchoParents::marker to RocksDB.
     assert_eq!(
         h.core.store.read(digest.to_vec()).await.unwrap(),
         Some(vec![1])
     );
-    assert_eq!(
-        h.core.store.read(EchoParents::marker(&digest)).await.unwrap(),
-        Some(digest.to_vec())
-    );
+    assert!(h.core.echo_parents.is_finished(&digest));
+    assert!(h
+        .core
+        .store
+        .read(EchoParents::marker(&digest))
+        .await
+        .unwrap()
+        .is_none());
 }

@@ -1,6 +1,7 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::error::{DagError, DagResult};
 use crate::messages::{worker_batch_key, Header};
+use crate::payload_receiver::ReceiptCache;
 use crate::primary::{PrimaryMessage, PrimaryWorkerMessage, Round};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -18,13 +19,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::Store;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, Duration, Instant};
 
 /// The resolution of the timer that checks whether we received replies to our sync requests, and triggers
 /// new sync requests if we didn't.
 const TIMER_RESOLUTION: u64 = 1_000;
 /// Upper bound (in ms) before retrying a pending worker batch sync request via another peer.
-const BATCH_SYNC_RETRY_DELAY: u64 = 2_000;
+const BATCH_SYNC_RETRY_DELAY: u64 = 4_000;
 
 struct BatchSyncRequest {
     round: Round,
@@ -310,6 +312,9 @@ pub struct HeaderWaiter {
     rx_synchronizer: Receiver<WaiterMessage>,
     /// Loops back to the core headers for which we got all parents and batches.
     tx_core: Sender<Header>,
+    /// Optional shared in-memory worker receipt cache for low-latency batch notifications
+    /// without queuing `NotifyRead` operations against the `Store` actor.
+    receipts: Option<ReceiptCache>,
 
     /// Network driver allowing to send messages to peer primaries.
     network: SimpleSender,
@@ -329,6 +334,7 @@ pub struct HeaderWaiter {
 }
 
 impl HeaderWaiter {
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: PublicKey,
@@ -340,6 +346,33 @@ impl HeaderWaiter {
         sync_retry_nodes: usize,
         rx_synchronizer: Receiver<WaiterMessage>,
         tx_core: Sender<Header>,
+    ) {
+        Self::spawn_with_receipts(
+            name,
+            committee,
+            store,
+            consensus_round,
+            gc_depth,
+            sync_retry_delay,
+            sync_retry_nodes,
+            rx_synchronizer,
+            tx_core,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_receipts(
+        name: PublicKey,
+        committee: Committee,
+        store: Store,
+        consensus_round: Arc<AtomicU64>,
+        gc_depth: Round,
+        sync_retry_delay: u64,
+        sync_retry_nodes: usize,
+        rx_synchronizer: Receiver<WaiterMessage>,
+        tx_core: Sender<Header>,
+        receipts: Option<ReceiptCache>,
     ) {
         tokio::spawn(async move {
             Self {
@@ -353,6 +386,7 @@ impl HeaderWaiter {
                 sync_retry_nodes,
                 rx_synchronizer,
                 tx_core,
+                receipts,
                 network: SimpleSender::new(),
                 worker_network: ReliableSender::new(),
                 worker_handlers: HashMap::new(),
@@ -367,19 +401,38 @@ impl HeaderWaiter {
     }
 
     /// Helper function. It waits for particular data to become available in the storage
-    /// and then delivers the specified header.
+    /// (and/or in-memory receipt notifications) and then delivers the specified header.
     async fn waiter(
-        mut missing: Vec<(Vec<u8>, Store)>,
+        mut missing_store: Vec<(Vec<u8>, Store)>,
+        missing_receipts: Vec<oneshot::Receiver<()>>,
         deliver: Header,
         mut handler: Receiver<()>,
     ) -> DagResult<Option<Header>> {
-        let waiting: Vec<_> = missing
-            .iter_mut()
-            .map(|(x, y)| y.notify_read(x.to_vec()))
-            .collect();
+        let store_fut = async {
+            let waiting: Vec<_> = missing_store
+                .iter_mut()
+                .map(|(x, y)| y.notify_read(x.to_vec()))
+                .collect();
+            try_join_all(waiting).await.map(|_| ()).map_err(DagError::from)
+        };
+        let receipt_fut = async {
+            for rx in missing_receipts {
+                if rx.await.is_err() {
+                    return Ok(false);
+                }
+            }
+            Ok::<bool, DagError>(true)
+        };
         tokio::select! {
-            result = try_join_all(waiting) => {
-                result.map(|_| Some(deliver)).map_err(DagError::from)
+            result = async {
+                store_fut.await?;
+                receipt_fut.await
+            } => {
+                match result {
+                    Ok(true) => Ok(Some(deliver)),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                }
             }
             _ = handler.recv() => Ok(None),
         }
@@ -505,15 +558,31 @@ impl HeaderWaiter {
                             }
 
                             // Resume this header when all missing local worker receipts arrive.
-                            let wait_for = missing
-                                .iter()
-                                .map(|(digest, worker_id)| {
-                                    (worker_batch_key(digest, *worker_id), self.store.clone())
-                                })
-                                .collect();
+                            let mut still_missing = Vec::with_capacity(missing.len());
+                            let (wait_for_store, wait_for_receipts) = if let Some(cache) = &self.receipts {
+                                let mut receivers = Vec::with_capacity(missing.len());
+                                for (digest, worker_id) in missing {
+                                    if let Some(rx) = cache.subscribe(digest.clone(), worker_id) {
+                                        still_missing.push((digest, worker_id));
+                                        receivers.push(rx);
+                                    }
+                                }
+                                if receivers.is_empty() {
+                                    self.tx_core.send(header).await.expect("Failed to send header");
+                                    continue;
+                                }
+                                (Vec::new(), receivers)
+                            } else {
+                                let mut store_keys = Vec::with_capacity(missing.len());
+                                for (digest, worker_id) in missing {
+                                    store_keys.push((worker_batch_key(&digest, worker_id), self.store.clone()));
+                                    still_missing.push((digest, worker_id));
+                                }
+                                (store_keys, Vec::new())
+                            };
                             let (tx_cancel, rx_cancel) = channel(1);
                             self.pending.insert(header_id, (round, author, tx_cancel, recovery));
-                            let fut = Self::waiter(wait_for, header, rx_cancel);
+                            let fut = Self::waiter(wait_for_store, wait_for_receipts, header, rx_cancel);
                             waiting.push(fut);
 
                             // Ask our worker to fetch missing bytes from the header author's worker.
@@ -522,7 +591,7 @@ impl HeaderWaiter {
                                 .expect("Failed to measure time")
                                 .as_millis();
                             let mut requires_sync = HashMap::new();
-                            for (digest, worker_id) in missing {
+                            for (digest, worker_id) in still_missing {
                                 self.batch_requests.entry((digest.clone(), worker_id))
                                     .and_modify(|req| req.round = round.max(req.round))
                                     .or_insert_with(|| {
@@ -569,7 +638,7 @@ impl HeaderWaiter {
                                 .collect();
                             let (tx_cancel, rx_cancel) = channel(1);
                             self.pending.insert(header_id, (round, author, tx_cancel, false));
-                            let fut = Self::waiter(wait_for, header, rx_cancel);
+                            let fut = Self::waiter(wait_for, Vec::new(), header, rx_cancel);
                             waiting.push(fut);
 
                             // Ensure we didn't already sent a sync request for these parents.
@@ -684,14 +753,17 @@ impl HeaderWaiter {
                         .collect();
                     let mut retry_batches: HashMap<(WorkerId, PublicKey), (Round, Vec<Digest>)> = HashMap::new();
                     for (digest, worker_id, round, author) in due_batches {
-                        if self
-                            .store
-                            .read(worker_batch_key(&digest, worker_id))
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
+                        let already_available = if let Some(cache) = &self.receipts {
+                            cache.contains(&digest, worker_id)
+                        } else {
+                            self.store
+                                .read(worker_batch_key(&digest, worker_id))
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        };
+                        if already_available {
                             self.batch_requests.remove(&(digest, worker_id));
                             continue;
                         }
@@ -713,6 +785,10 @@ impl HeaderWaiter {
                             target
                         );
                         self.send_worker_sync(worker_id, digests, target, round).await;
+                    }
+
+                    if let Some(cache) = &self.receipts {
+                        cache.prune_closed_waiters();
                     }
 
                     // Reschedule the timer.
