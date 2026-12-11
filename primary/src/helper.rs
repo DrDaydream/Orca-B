@@ -8,9 +8,68 @@ use config::Committee;
 use crypto::{Digest, PublicKey};
 use log::{error, warn};
 use network::SimpleSender;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, RwLock};
 use store::Store;
 use tokio::sync::mpsc::{Receiver, Sender};
+#[cfg(test)]
+use tokio::sync::Notify;
+
+const LOCAL_VOTE_CACHE_CAPACITY: usize = 16_384;
+
+#[derive(Default)]
+struct LocalVoteCacheState {
+    entries: HashMap<Digest, Vec<GrbcVote>>,
+    order: VecDeque<Digest>,
+}
+
+/// Bounded in-memory store of our own signed GRBC votes shared between `Core`
+/// and `Helper`, eliminating two synchronous RocksDB writes per block.
+#[derive(Clone, Default)]
+pub(crate) struct LocalVoteCache {
+    state: Arc<RwLock<LocalVoteCacheState>>,
+    #[cfg(test)]
+    notify: Arc<Notify>,
+}
+
+impl LocalVoteCache {
+    pub(crate) fn record(&self, digest: Digest, vote: GrbcVote) {
+        {
+            let mut guard = self.state.write().expect("LocalVoteCache lock poisoned");
+            if let Some(votes) = guard.entries.get_mut(&digest) {
+                if !votes.iter().any(|existing| existing.phase == vote.phase) {
+                    votes.push(vote);
+                }
+            } else {
+                guard.entries.insert(digest.clone(), vec![vote]);
+                guard.order.push_back(digest);
+                if guard.order.len() > LOCAL_VOTE_CACHE_CAPACITY {
+                    if let Some(oldest) = guard.order.pop_front() {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn get(&self, digest: &Digest) -> Option<Vec<GrbcVote>> {
+        let guard = self.state.read().expect("LocalVoteCache lock poisoned");
+        guard.entries.get(digest).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for(&self, digest: &Digest) {
+        loop {
+            let notified = self.notify.notified();
+            if self.get(digest).is_some() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 pub(crate) enum RepairRequest {
     Proposals(Vec<Digest>, PublicKey),
@@ -28,14 +87,33 @@ pub struct Helper {
     /// A network sender to reply to the sync requests.
     network: SimpleSender,
     tx_votes: Sender<VoteDispatch>,
+    /// Shared in-memory cache of local GRBC votes written by `Core`.
+    local_votes: LocalVoteCache,
 }
 
 impl Helper {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn(
         committee: Committee,
         store: Store,
         rx_primaries: Receiver<RepairRequest>,
         tx_votes: Sender<VoteDispatch>,
+    ) {
+        Self::spawn_with_local_votes(
+            committee,
+            store,
+            rx_primaries,
+            tx_votes,
+            LocalVoteCache::default(),
+        );
+    }
+
+    pub(crate) fn spawn_with_local_votes(
+        committee: Committee,
+        store: Store,
+        rx_primaries: Receiver<RepairRequest>,
+        tx_votes: Sender<VoteDispatch>,
+        local_votes: LocalVoteCache,
     ) {
         tokio::spawn(async move {
             Self {
@@ -44,6 +122,7 @@ impl Helper {
                 rx_primaries,
                 network: crate::adversary::simple_sender(),
                 tx_votes,
+                local_votes,
             }
             .run()
             .await;
@@ -74,15 +153,22 @@ impl Helper {
                     continue;
                 }
                 // Queue saved votes before reading or serializing the signed header.
-                if let Some(data) = self
-                    .store
-                    .read(local_votes_key(&digest))
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    let votes: Vec<GrbcVote> =
-                        bincode::deserialize(&data).expect("Failed to deserialize local votes");
+                // Prefer the in-memory cache populated by Core, falling back to
+                // RocksDB only for legacy/cold-recovered entries.
+                let votes = if let Some(votes) = self.local_votes.get(&digest) {
+                    Some(votes)
+                } else {
+                    self.store
+                        .read(local_votes_key(&digest))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|data| {
+                            bincode::deserialize::<Vec<GrbcVote>>(&data)
+                                .expect("Failed to deserialize local votes")
+                        })
+                };
+                if let Some(votes) = votes {
                     self.tx_votes
                         .send(VoteDispatch {
                             requestor: Some(origin),
@@ -171,5 +257,42 @@ mod tests {
                 .is_err(),
             "Duplicate digests in a single request must only be sent once"
         );
+    }
+
+    #[tokio::test]
+    async fn helper_serves_local_votes_from_memory_without_store_writes() {
+        use crate::common::votes;
+        use crate::messages::GrbcPhase;
+
+        let requestor = keys()[1].0;
+        let path = format!(".db_test_helper_mem_votes_{}", std::process::id());
+        let store = Store::new(&path).unwrap();
+        let p = proposal();
+        let digest = p.block().digest();
+        let echo = votes(&p.header, GrbcPhase::Echo).remove(0);
+        let ready = votes(&p.header, GrbcPhase::Ready).remove(0);
+
+        let local_votes = LocalVoteCache::default();
+        local_votes.record(digest.clone(), echo.clone());
+        local_votes.record(digest.clone(), echo.clone()); // duplicate ignored
+        local_votes.record(digest.clone(), ready.clone());
+
+        let (tx_req, rx_req) = channel(10);
+        let (tx_votes, mut rx_votes) = channel(10);
+        Helper::spawn_with_local_votes(committee(), store, rx_req, tx_votes, local_votes);
+
+        tx_req
+            .send(RepairRequest::Votes(vec![digest], requestor))
+            .await
+            .unwrap();
+
+        let dispatch = timeout(Duration::from_secs(2), rx_votes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch.requestor, Some(requestor));
+        assert_eq!(dispatch.votes.len(), 2);
+        assert_eq!(dispatch.votes[0].phase, GrbcPhase::Echo);
+        assert_eq!(dispatch.votes[1].phase, GrbcPhase::Ready);
     }
 }

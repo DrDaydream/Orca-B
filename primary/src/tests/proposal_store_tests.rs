@@ -732,3 +732,25 @@ async fn remote_duplicate_cache_eviction_and_restart_do_not_prevent_recovery() {
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn stored_header_cache_skips_duplicate_writes() {
+    let p = proposal();
+    let (tx_store, mut rx_store) = channel(4);
+    let mut storage = Store::from_channel(tx_store);
+    let cache = StoredHeaderCache::default();
+
+    store_verified_proposal_cached(&mut storage, p.header.clone(), Some(&cache))
+        .await
+        .unwrap();
+    assert_header_write(rx_store.try_recv().unwrap(), &p.header);
+
+    // Second store for the same block_digest hits the in-memory cache and skips RocksDB.
+    store_verified_proposal_cached(&mut storage, p.header.clone(), Some(&cache))
+        .await
+        .unwrap();
+    assert!(
+        rx_store.try_recv().is_err(),
+        "Cached header must not be rewritten to RocksDB"
+    );
+}

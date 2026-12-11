@@ -57,6 +57,16 @@ impl ReceiptCache {
         }
         missing
     }
+
+    /// Return only keys not already present in the cache, deduplicated within `items`.
+    pub(crate) fn filter_absent(&self, items: Vec<(Digest, WorkerId)>) -> Vec<(Digest, WorkerId)> {
+        let guard = self.0.read().expect("ReceiptCache lock poisoned");
+        let mut seen = HashSet::with_capacity(items.len());
+        items
+            .into_iter()
+            .filter(|key| !guard.entries.contains(key) && seen.insert(key.clone()))
+            .collect()
+    }
 }
 
 /// Receives batches' digests of other authorities. These are only needed to verify incoming
@@ -102,12 +112,16 @@ impl PayloadReceiver {
                     Err(_) => break,
                 }
             }
-            let entries: Vec<_> = batch
+            let new_items = self.receipts.filter_absent(batch);
+            if new_items.is_empty() {
+                continue;
+            }
+            let entries: Vec<_> = new_items
                 .iter()
                 .map(|(digest, worker_id)| (worker_batch_key(digest, *worker_id), Vec::default()))
                 .collect();
             self.store.write_batch(entries).await;
-            self.receipts.insert_many(batch);
+            self.receipts.insert_many(new_items);
         }
     }
 }
@@ -171,5 +185,64 @@ mod tests {
         assert!(!missing);
         assert!(rx_store.try_recv().is_err());
         assert!(rx_waiter.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_receipts_are_not_rewritten_to_store() {
+        let (tx_store, mut rx_store) = channel(8);
+        let store = Store::from_channel(tx_store);
+        let (tx_workers, rx_workers) = channel(16);
+        let receipts = ReceiptCache::default();
+
+        PayloadReceiver::spawn_with_cache(store, rx_workers, receipts.clone());
+
+        let d1 = Digest([31; 32]);
+        let d2 = Digest([32; 32]);
+        // Send intra-batch duplicates.
+        tx_workers.send((d1.clone(), 0)).await.unwrap();
+        tx_workers.send((d1.clone(), 0)).await.unwrap();
+        tx_workers.send((d2.clone(), 0)).await.unwrap();
+
+        let mut written_keys = Vec::new();
+        timeout(Duration::from_secs(2), async {
+            while written_keys.len() < 2 {
+                match rx_store.recv().await.unwrap() {
+                    StoreCommand::WriteBatch(entries) => {
+                        written_keys.extend(entries.into_iter().map(|(k, _)| k));
+                    }
+                    other => panic!(
+                        "Unexpected store command: {:?}",
+                        std::mem::discriminant(&other)
+                    ),
+                }
+            }
+        })
+        .await
+        .expect("Initial unique receipts were not written");
+        assert_eq!(
+            written_keys,
+            vec![worker_batch_key(&d1, 0), worker_batch_key(&d2, 0)]
+        );
+
+        // Wait until cache records both keys, then send cross-batch duplicates.
+        let mut payload = BTreeMap::new();
+        payload.insert(d1.clone(), 0);
+        payload.insert(d2.clone(), 0);
+        timeout(Duration::from_secs(2), async {
+            while !receipts.missing_keys(&payload).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tx_workers.send((d1, 0)).await.unwrap();
+        tx_workers.send((d2, 0)).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), rx_store.recv())
+                .await
+                .is_err(),
+            "Cached receipts must not trigger redundant RocksDB writes"
+        );
     }
 }

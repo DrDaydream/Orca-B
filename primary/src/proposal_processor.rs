@@ -4,7 +4,9 @@ use crate::messages::Header;
 #[cfg(test)]
 use crate::messages::Proposal;
 use crate::primary::{PrimaryMessage, Round};
-use crate::proposal_store::{load_proposal, store_verified_proposal};
+use crate::proposal_store::{
+    load_proposal, store_verified_proposal_cached, StoredHeaderCache,
+};
 use crate::synchronizer::Synchronizer;
 use bytes::Bytes;
 use config::Committee;
@@ -195,13 +197,23 @@ impl StoredProposalHeader {
         (header, stored, block)
     }
 
+    #[cfg(test)]
     pub(super) async fn store(
         store: &mut Store,
         header: Header,
         guard: Option<ProposalGuard>,
     ) -> DagResult<Self> {
+        Self::store_cached(store, header, guard, None).await
+    }
+
+    pub(super) async fn store_cached(
+        store: &mut Store,
+        header: Header,
+        guard: Option<ProposalGuard>,
+        cache: Option<&StoredHeaderCache>,
+    ) -> DagResult<Self> {
         Ok(Self::Stored(
-            store_verified_proposal(store, header).await?,
+            store_verified_proposal_cached(store, header, cache).await?,
             guard,
         ))
     }
@@ -264,7 +276,7 @@ pub(crate) async fn prepare_remote_header(
     recovery_only: bool,
 ) -> DagResult<StoredProposalHeader> {
     header.verify(committee)?;
-    prepare_verified_header(header, synchronizer, store, guard, recovery_only).await
+    prepare_verified_header(header, synchronizer, store, guard, recovery_only, None).await
 }
 
 async fn prepare_verified_header(
@@ -273,11 +285,12 @@ async fn prepare_verified_header(
     store: &mut Store,
     guard: Option<ProposalGuard>,
     recovery_only: bool,
+    stored_headers: Option<&StoredHeaderCache>,
 ) -> DagResult<StoredProposalHeader> {
     if !recovery_only && synchronizer.missing_payload(&header).await? {
         return Ok(StoredProposalHeader::Metadata(header));
     }
-    StoredProposalHeader::store(store, header, guard).await
+    StoredProposalHeader::store_cached(store, header, guard, stored_headers).await
 }
 
 /// The reliable sender takes ownership on its first successful enqueue. Poll
@@ -310,10 +323,13 @@ pub(crate) async fn prepare_local_proposal(
     in_flight: ProposalGuard,
     tx: &CoreHeaderSender,
 ) -> DagResult<(Vec<CancelHandler>, Vec<SocketAddr>)> {
-    prepare_local_proposal_with_verifier(header, &committee, None, store, outbound, in_flight, tx)
-        .await
+    prepare_local_proposal_with_verifier(
+        header, &committee, None, store, outbound, in_flight, tx, None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_local_proposal_with_verifier(
     header: Header,
     committee: &Committee,
@@ -322,11 +338,13 @@ async fn prepare_local_proposal_with_verifier(
     outbound: (&mut ReliableSender, Vec<SocketAddr>),
     in_flight: ProposalGuard,
     tx: &CoreHeaderSender,
+    stored_headers: Option<&StoredHeaderCache>,
 ) -> DagResult<(Vec<CancelHandler>, Vec<SocketAddr>)> {
     let (header, bytes) = verify_and_serialize_local_proposal(header, committee, verifier)?;
     let (network, addresses) = outbound;
     let dispatch = try_broadcast(network, addresses, bytes);
-    let header = StoredProposalHeader::store(store, header, Some(in_flight)).await?;
+    let header = StoredProposalHeader::store_cached(store, header, Some(in_flight), stored_headers)
+        .await?;
     tx.send(header, "local").await?;
     Ok(dispatch)
 }
@@ -390,16 +408,31 @@ pub(super) fn report(result: DagResult<()>) {
 }
 
 /// HeaderWaiter returns authenticated headers once every missing worker receipt is in the store.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_repaired_headers(
+    store: Store,
+    repaired: Receiver<Header>,
+    tx: CoreHeaderSender,
+) {
+    spawn_repaired_headers_with_cache(store, repaired, tx, StoredHeaderCache::default());
+}
+
+pub(crate) fn spawn_repaired_headers_with_cache(
     mut store: Store,
     mut repaired: Receiver<Header>,
     tx: CoreHeaderSender,
+    stored_headers: StoredHeaderCache,
 ) {
     tokio::spawn(async move {
         while let Some(header) = repaired.recv().await {
-            let stored = StoredProposalHeader::store(&mut store, header, None)
-                .await
-                .expect("Failed to store repaired header");
+            let stored = StoredProposalHeader::store_cached(
+                &mut store,
+                header,
+                None,
+                Some(&stored_headers),
+            )
+            .await
+            .expect("Failed to store repaired header");
             report(tx.send(stored, "repaired").await);
         }
     });
@@ -422,8 +455,37 @@ impl DeliveredHeaders {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_proposal_processors(
+    name: PublicKey,
+    committee: Committee,
+    store: Store,
+    consensus_round: Arc<AtomicU64>,
+    gc_depth: Round,
+    rx_remote: Receiver<QueuedProposal>,
+    synchronizer: Synchronizer,
+    rx_local: Receiver<Header>,
+    tx: CoreHeaderSender,
+    in_flight: ProposalTracker,
+) {
+    spawn_proposal_processors_with_cache(
+        name,
+        committee,
+        store,
+        consensus_round,
+        gc_depth,
+        rx_remote,
+        synchronizer,
+        rx_local,
+        tx,
+        in_flight,
+        StoredHeaderCache::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_proposal_processors_with_cache(
     name: PublicKey,
     committee: Committee,
     store: Store,
@@ -434,6 +496,7 @@ pub(crate) fn spawn_proposal_processors(
     mut rx_local: Receiver<Header>,
     tx: CoreHeaderSender,
     in_flight: ProposalTracker,
+    stored_headers: StoredHeaderCache,
 ) {
     // A remote payload check cannot block local proposals or signed GRBC votes.
     let remote_committee = Arc::new(committee.clone());
@@ -444,6 +507,7 @@ pub(crate) fn spawn_proposal_processors(
     let remote_store = store.clone();
     let remote_round = consensus_round.clone();
     let remote_tx = tx.clone();
+    let remote_stored_headers = stored_headers.clone();
     tokio::spawn(async move {
         let limit = remote_committee.size().max(1);
         let capacity = limit.saturating_mul(gc_depth as usize).max(1);
@@ -466,6 +530,7 @@ pub(crate) fn spawn_proposal_processors(
             let id = header.id.clone();
             let mut sync = synchronizer.clone();
             let mut store = remote_store.clone();
+            let stored_headers = remote_stored_headers.clone();
             let tx = &remote_tx;
             let old = old(header.round);
             async move {
@@ -483,6 +548,7 @@ pub(crate) fn spawn_proposal_processors(
                             &mut store,
                             Some(guard),
                             old && recovery,
+                            Some(&stored_headers),
                         )
                         .await?
                     };
@@ -610,6 +676,7 @@ pub(crate) fn spawn_proposal_processors(
                             (&mut network, addresses.clone()),
                             guard,
                             &tx,
+                            Some(&stored_headers),
                         )
                         .await?;
                         pending.entry(round).or_default().extend(handlers);

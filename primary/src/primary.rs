@@ -4,16 +4,17 @@ use crate::error::DagError;
 use crate::garbage_collector::GarbageCollector;
 use crate::grade_ingress::{ConsensusSender, GradeEnvelope};
 use crate::header_waiter::HeaderWaiter;
-use crate::helper::{Helper, RepairRequest};
+use crate::helper::{Helper, LocalVoteCache, RepairRequest};
 use crate::messages::{
     Certificate, ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcVote,
     GrbcVoteBatch as VoteBatch, Header,
 };
 use crate::payload_receiver::{PayloadReceiver, ReceiptCache};
 use crate::proposal_processor::{
-    spawn_proposal_processors, spawn_repaired_headers, CoreHeaderSender, ProposalTracker,
-    QueuedProposal,
+    spawn_proposal_processors_with_cache, spawn_repaired_headers_with_cache, CoreHeaderSender,
+    ProposalTracker, QueuedProposal,
 };
+use crate::proposal_store::StoredHeaderCache;
 use crate::proposer::{LeaderWaitHint, Proposer};
 use crate::synchronizer::Synchronizer;
 use crate::verified_vote::{VerifiedGrbcVote, VotePruneFilter};
@@ -425,12 +426,14 @@ impl Primary {
             parameters.gc_depth,
             rx_votes,
         );
-        spawn_repaired_headers(
+        let stored_headers = StoredHeaderCache::default();
+        spawn_repaired_headers_with_cache(
             store.clone(),
             rx_headers_loopback,
             tx_stored_proposals.clone(),
+            stored_headers.clone(),
         );
-        spawn_proposal_processors(
+        spawn_proposal_processors_with_cache(
             name,
             committee.clone(),
             store.clone(),
@@ -441,10 +444,12 @@ impl Primary {
             rx_headers,
             tx_stored_proposals,
             in_flight.clone(),
+            stored_headers,
         );
 
         // Core handles compact validated headers and GRBC votes.
         let leader_wait = LeaderWaitHint::default();
+        let shared_local_votes = LocalVoteCache::default();
         Core::spawn(
             name,
             committee.clone(),
@@ -463,6 +468,7 @@ impl Primary {
             tx_consensus,
             /* tx_proposer */ tx_parents,
             leader_wait.clone(),
+            shared_local_votes.clone(),
             rx_consensus_commands,
             tx_cleanup,
         );
@@ -501,7 +507,13 @@ impl Primary {
         );
 
         // The `Helper` is dedicated to reply to certificates requests from other primaries.
-        Helper::spawn(committee.clone(), store, rx_cert_requests, tx_votes);
+        Helper::spawn_with_local_votes(
+            committee.clone(),
+            store,
+            rx_cert_requests,
+            tx_votes,
+            shared_local_votes,
+        );
 
         // NOTE: This log entry is used to compute performance.
         info!(

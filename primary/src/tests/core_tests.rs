@@ -76,6 +76,8 @@ impl Harness {
                 echo_parents: EchoParents::default(),
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
+                shared_local_votes: crate::helper::LocalVoteCache::default(),
+                committed_markers: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
                 awaiting_payload: HashMap::new(),
@@ -228,6 +230,7 @@ async fn runtime_review_stored_self_progresses_while_a_remote_vote_is_waiting() 
     let mut core = h.core;
     let mut events = h.events;
     let mut storage = core.store.clone();
+    let local_votes = core.shared_local_votes.clone();
     let remote = Proposal {
         header: crate::common::headers().remove(0),
     };
@@ -255,16 +258,10 @@ async fn runtime_review_stored_self_progresses_while_a_remote_vote_is_waiting() 
             .unwrap();
             tx_stored.send(stored).await.ok().unwrap();
             if p.header.id == remote.header.id {
-                storage
-                    .notify_read(local_votes_key(&remote.block().digest()))
-                    .await
-                    .unwrap();
+                local_votes.wait_for(&remote.block().digest()).await;
             }
         }
-        storage
-            .notify_read(local_votes_key(&own.block().digest()))
-            .await
-            .unwrap();
+        local_votes.wait_for(&own.block().digest()).await;
         let mut observed = HashSet::new();
         for _ in 0..2 {
             match events.recv().await.unwrap() {
@@ -2500,4 +2497,39 @@ async fn metadata_arrival_suppresses_redundant_proposal_repair_while_awaiting_pa
         .unwrap();
     assert!(!h.core.awaiting_payload.contains_key(&digest));
     assert_eq!(h.grades(), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn local_votes_stay_in_memory_and_completion_writes_compact_marker() {
+    use crate::messages::local_votes_key;
+
+    let mut h = Harness::new("compact_primary_writes", 0);
+    let p = proposal();
+    let digest = p.block().digest();
+    h.core.process_proposal(p.clone()).await.unwrap();
+    for vote in votes(&p.header, GrbcPhase::Ready).into_iter().skip(1).take(2) {
+        h.core.process_grbc_vote(vote).await.unwrap();
+    }
+    assert_eq!(h.grades(), vec![1, 2]);
+
+    // Local votes are served from shared memory without writing local_votes_key to RocksDB.
+    let cached = h.core.shared_local_votes.get(&digest).unwrap();
+    assert_eq!(cached.len(), 2);
+    assert!(h
+        .core
+        .store
+        .read(local_votes_key(&digest))
+        .await
+        .unwrap()
+        .is_none());
+
+    // Completion writes a 1-byte marker instead of re-serializing the full Header/Certificate.
+    assert_eq!(
+        h.core.store.read(digest.to_vec()).await.unwrap(),
+        Some(vec![1])
+    );
+    assert_eq!(
+        h.core.store.read(EchoParents::marker(&digest)).await.unwrap(),
+        Some(digest.to_vec())
+    );
 }

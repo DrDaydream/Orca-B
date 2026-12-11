@@ -5,7 +5,7 @@ use crate::grade_ingress::ConsensusSender;
 #[cfg(test)]
 use crate::messages::Proposal;
 use crate::messages::{
-    local_votes_key, Certificate, ConsensusCommand, ConsensusMessage, GrbcPhase, GrbcVote, Header,
+    Certificate, ConsensusCommand, ConsensusMessage, GrbcPhase, GrbcVote, Header,
 };
 use crate::primary::{PrimaryMessage, Round};
 use crate::proposal_processor::{
@@ -126,6 +126,10 @@ pub struct Core {
     parent_reads: JoinSet<(Digest, DagResult<Option<Header>>)>,
     last_ready: HashMap<Round, HashSet<PublicKey>>,
     local_votes: HashMap<Digest, SavedVotes>,
+    /// Shared in-memory cache of local signed votes read by `Helper`.
+    shared_local_votes: crate::helper::LocalVoteCache,
+    /// Blocks whose compact completion marker has already been persisted via `process_committed`.
+    committed_markers: HashMap<Digest, Round>,
     deferred_vote_blocks: usize,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
     /// Authenticated headers already handed to `HeaderWaiter` for worker batch sync.
@@ -176,6 +180,7 @@ impl Core {
         tx_consensus: ConsensusSender,
         tx_proposer: Sender<ProposerMessage>,
         leader_wait: LeaderWaitHint,
+        shared_local_votes: crate::helper::LocalVoteCache,
         rx_consensus: Receiver<ConsensusCommand>,
         tx_cleanup: tokio::sync::watch::Sender<Round>,
     ) {
@@ -218,6 +223,8 @@ impl Core {
                 parent_reads: JoinSet::new(),
                 last_ready: HashMap::new(),
                 local_votes: HashMap::new(),
+                shared_local_votes,
+                committed_markers: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
                 awaiting_payload: HashMap::new(),
@@ -519,9 +526,7 @@ impl Core {
         }
         let already_pending = saved.sent < saved.votes.len();
         saved.votes.push(vote.clone());
-        self.store
-            .write(local_votes_key(&digest), bincode::serialize(&saved.votes)?)
-            .await;
+        self.shared_local_votes.record(digest, vote.clone());
         if !already_pending && self.deferred_vote_blocks != 0 {
             self.deferred_vote_blocks += 1;
         } else if !already_pending {
@@ -609,6 +614,7 @@ impl Core {
     /// Publish actual commit records to readers and advance the storage cleanup watermark.
     async fn process_committed(&mut self, blocks: Vec<Certificate>) -> DagResult<()> {
         let mut notifications = Vec::new();
+        let mut commit_writes = Vec::new();
         for block in &blocks {
             let header = &block.header;
             let digest = block.digest();
@@ -637,12 +643,18 @@ impl Core {
                     DagError::MalformedHeader(header.id.clone())
                 );
             }
-            if !self.completed.contains(&header.id) {
-                self.store
-                    .write(digest.to_vec(), bincode::serialize(block)?)
-                    .await;
+            if !self.completed.contains(&header.id)
+                && !self.committed_markers.contains_key(&digest)
+            {
+                commit_writes.push((digest.to_vec(), vec![1]));
+                if header.round >= self.gc_round {
+                    self.committed_markers.insert(digest.clone(), header.round);
+                }
             }
             notifications.push((digest, header.id.clone()));
+        }
+        if !commit_writes.is_empty() {
+            self.store.write_batch(commit_writes).await;
         }
         self.synchronizer.committed(notifications).await;
         let round = blocks.iter().map(Certificate::round).max().unwrap_or(0);
@@ -997,12 +1009,12 @@ impl Core {
         }
         let digest = block.digest();
         self.awaiting_payload.remove(&digest);
-        self.store
-            .write_batch(vec![
-                (digest.to_vec(), bincode::serialize(block)?),
-                (EchoParents::marker(&digest), digest.to_vec()),
-            ])
-            .await;
+        let mut writes = Vec::with_capacity(2);
+        if self.committed_markers.remove(&digest).is_none() {
+            writes.push((digest.to_vec(), vec![1]));
+        }
+        writes.push((EchoParents::marker(&digest), digest.to_vec()));
+        self.store.write_batch(writes).await;
         self.echo_parents.finish(digest, block.round());
         self.echo_parents.forget_child(&block.header);
         if block.round() >= self.gc_round {
@@ -1510,6 +1522,7 @@ impl Core {
         self.missing_proposals
             .retain(|_, (round, _)| *round >= gc_round);
         self.awaiting_payload.retain(|_, round| *round >= gc_round);
+        self.committed_markers.retain(|_, round| *round >= gc_round);
         self.local_votes
             .retain(|_, saved| saved.votes.first().map_or(false, |v| v.round >= gc_round));
         self.deferred_vote_blocks = self
