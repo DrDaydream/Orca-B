@@ -337,8 +337,12 @@ impl Proposer {
         tokio::pin!(timer);
         let leader_timer = sleep(Duration::from_millis(0));
         tokio::pin!(leader_timer);
+        let profile_timer = sleep(Duration::from_millis(0));
+        tokio::pin!(profile_timer);
         let mut waiting_for_leader = false;
         let mut leader_wait_armed_round: Round = 0;
+        let mut waiting_for_profile = false;
+        let mut profile_delay_armed_round: Round = 0;
 
         loop {
             // Check if we can propose a new header. We propose when we have a quorum of
@@ -375,7 +379,29 @@ impl Proposer {
                     || enough_digests
                     || (!self.silent && self.round > 1 && has_digests));
 
-            if ready_to_propose {
+            if ready_to_propose && !self.silent {
+                if profile_delay_armed_round != self.round {
+                    profile_delay_armed_round = self.round;
+                    if let Some(delay_ms) = adversary::proposal_delay_ms(self.name, self.round) {
+                        debug!(
+                            "BENCH_PROPOSAL_DELAY round={} delay_ms={}",
+                            self.round, delay_ms
+                        );
+                        profile_timer
+                            .as_mut()
+                            .reset(Instant::now() + Duration::from_millis(delay_ms));
+                        waiting_for_profile = true;
+                    } else {
+                        waiting_for_profile = false;
+                    }
+                } else if waiting_for_profile && profile_timer.is_elapsed() {
+                    waiting_for_profile = false;
+                }
+            } else if !enough_parents || self.silent {
+                waiting_for_profile = false;
+            }
+
+            if ready_to_propose && !waiting_for_profile {
                 if self.silent {
                     // Consume this round's parent set so an elapsed timer does
                     // not spin. Keep payload digests for the next round.
@@ -391,6 +417,7 @@ impl Proposer {
                 }
 
                 waiting_for_leader = false;
+                waiting_for_profile = false;
                 // Reschedule the timer and re-evaluate loop state before polling select!.
                 let deadline = Instant::now() + Duration::from_millis(self.max_header_delay);
                 timer.as_mut().reset(deadline);
@@ -399,9 +426,13 @@ impl Proposer {
 
             tokio::select! {
                 Some((parents, weak_edges, virtual_edges, round)) = self.rx_core.recv() => {
+                    let prev_round = self.round;
                     self.apply_parents(parents, weak_edges, virtual_edges, round).await;
                     while let Ok((parents, weak_edges, virtual_edges, round)) = self.rx_core.try_recv() {
                         self.apply_parents(parents, weak_edges, virtual_edges, round).await;
+                    }
+                    if self.round > prev_round {
+                        waiting_for_profile = false;
                     }
                 }
                 Some((digest, worker_id)) = self.rx_workers.recv() => {
@@ -413,6 +444,9 @@ impl Proposer {
                 }
                 () = &mut leader_timer, if waiting_for_leader => {
                     waiting_for_leader = false;
+                }
+                () = &mut profile_timer, if waiting_for_profile => {
+                    waiting_for_profile = false;
                 }
                 () = &mut timer, if !timer_expired => {
                     // Nothing to do.

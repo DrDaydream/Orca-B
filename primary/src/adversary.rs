@@ -138,33 +138,42 @@ impl Policy {
     }
 
     fn schedules_local_sender(&self) -> bool {
-        self.config.mode == Mode::Network
-            || (matches!(self.config.mode, Mode::Silent | Mode::Targeted)
-                && self.byzantine.contains(&self.name))
+        // A3 (Targeted) and A5 (Network) now apply uniform local proposer delays
+        // (0..=delay_ms) aligned with Bullshark's `proposal_profile`, rather than
+        // obsolete round-robin packet-layer delays. Keep packet-layer drop only
+        // for in-process Silent mode.
+        self.config.mode == Mode::Silent && self.byzantine.contains(&self.name)
     }
 
-    fn should_delay(&self, round: u64, origins: &[PublicKey], recipient: PublicKey) -> bool {
-        if !self.active(round) || !origins.contains(&self.leader(round)) {
-            return false;
+    fn proposal_delay_ms(&self, name: PublicKey, round: u64) -> Option<u64> {
+        if !self.active(round) || self.config.delay_ms == 0 {
+            return None;
         }
-        match self.config.mode {
-            Mode::Targeted if !self.byzantine.contains(&self.name) => return false,
-            Mode::Targeted | Mode::Network => {}
-            _ => return false,
+        let delayed = match self.config.mode {
+            Mode::Targeted => self.byzantine.contains(&name),
+            Mode::Network => true,
+            Mode::None | Mode::Silent => false,
+        };
+        if !delayed {
+            return None;
         }
-        // Rank a fixed set of honest recipients for this known leader round.
-        // Selecting half by rank guarantees a nonempty, reproducible group.
-        let mut recipients: Vec<_> = self
+        let launch_id = self
             .leaders
             .iter()
-            .filter(|peer| !self.byzantine.contains(peer))
-            .copied()
-            .collect();
-        recipients.sort_by_key(|peer| (score(peer, round, self.config.seed, 3), *peer));
-        recipients
-            .iter()
-            .take((recipients.len() + 1) / 2)
-            .any(|peer| *peer == recipient)
+            .position(|peer| *peer == name)
+            .unwrap_or(0) as u64;
+        let mut hasher = Sha512::new();
+        hasher.update(b"local-proposal-delay-v1");
+        hasher.update(self.config.seed.to_le_bytes());
+        hasher.update(launch_id.to_le_bytes());
+        hasher.update(round.to_le_bytes());
+        let sample = u64::from_le_bytes(hasher.finalize()[..8].try_into().unwrap());
+        let delay = sample % (self.config.delay_ms + 1);
+        (delay > 0).then_some(delay)
+    }
+
+    fn should_delay(&self, _round: u64, _origins: &[PublicKey], _recipient: PublicKey) -> bool {
+        false
     }
 
     fn classify(
@@ -281,11 +290,15 @@ pub fn initialize(name: PublicKey, committee: &Committee) -> Result<(), String> 
 }
 
 pub(crate) fn schedule_aba() -> bool {
+    false
+}
+
+pub(crate) fn proposal_delay_ms(name: PublicKey, round: u64) -> Option<u64> {
     RUNTIME
         .lock()
         .unwrap()
         .as_ref()
-        .map_or(false, |runtime| runtime.policy.config.mode == Mode::Network)
+        .and_then(|runtime| runtime.policy.proposal_delay_ms(name, round))
 }
 
 pub(crate) fn fixed_silence(name: PublicKey, round: u64) -> Option<bool> {
