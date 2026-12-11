@@ -263,11 +263,11 @@ impl Proposer {
     }
 
     fn max_batches_per_header(&self) -> usize {
-        const MAX_HEADER_BURST_MULTIPLIER: usize = 4;
         if self.header_size == 0 {
             return usize::MAX;
         }
-        (self.header_size.saturating_add(31) / 32).saturating_mul(MAX_HEADER_BURST_MULTIPLIER)
+        // LemonShark Appendix E.2: cap each block at `header_size` bytes (~32 batches for 1000B).
+        self.header_size.saturating_add(31) / 32
     }
 
     fn drain_worker_digests(&mut self, drain_to_cap: bool) {
