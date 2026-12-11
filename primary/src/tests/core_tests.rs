@@ -2539,3 +2539,50 @@ async fn local_votes_stay_in_memory_and_completion_writes_compact_marker() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn historical_weak_edge_hits_position_history_without_recursive_disk_reads() {
+    let mut h = Harness::new("weak_edge_position_history", 0);
+    let r1: Vec<_> = crate::common::headers()
+        .into_iter()
+        .take(3)
+        .map(|header| Proposal { header })
+        .collect();
+    for p in &r1 {
+        h.core.process_proposal(p.clone()).await.unwrap();
+    }
+    let old_weak_target = r1[0].block().digest();
+    let r1_digests: BTreeSet<_> = r1.iter().map(|p| p.block().digest()).collect();
+    let mut r2 = Vec::new();
+    for (author, _) in keys().into_iter().take(3) {
+        let mut p = proposal();
+        p.header.author = author;
+        p.header.round = 2;
+        p.header.parents = r1_digests.clone();
+        resign(&mut p);
+        h.core.process_proposal(p.clone()).await.unwrap();
+        r2.push(p);
+    }
+
+    // GC round 1 out of active `positions` (gc_round = 2), leaving only bounded position_history.
+    h.core
+        .consensus_round
+        .store(h.core.gc_depth + 2, Ordering::Relaxed);
+    h.core.cleanup();
+    assert_eq!(h.core.gc_round, 2);
+
+    // Round-3 header has a weak edge pointing to the GC'd round-1 block.
+    let mut r3 = proposal();
+    r3.header.round = 3;
+    r3.header.parents = r2.iter().map(|p| p.block().digest()).collect();
+    r3.header.weak_edges = std::iter::once(old_weak_target).collect();
+    resign(&mut r3);
+
+    h.core.process_proposal(r3.clone()).await.unwrap();
+    assert!(
+        h.core.queued_parent_reads.is_empty(),
+        "Verified round-1 weak edge must hit position_history without disk reads"
+    );
+    assert!(h.core.pending_headers.is_empty());
+    assert!(h.core.proposal_headers.contains_key(&r3.header.id));
+}

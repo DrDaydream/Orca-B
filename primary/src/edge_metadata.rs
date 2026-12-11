@@ -3,12 +3,17 @@ use crate::messages::{Certificate, Header};
 use crate::primary::Round;
 use config::Committee;
 use crypto::{Digest, Hash as _, PublicKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const RECOVERY_LEASE: Duration = Duration::from_secs(5);
+/// Bounded history of already-verified `(round, author)` positions retained across GC.
+/// Prevents weak edges referencing blocks below `gc_round` from recursively re-reading
+/// and re-verifying the entire historical DAG back to round 1 on every GC cycle.
+/// 65,536 entries ≈ 5 MB RAM (~3,200 rounds at 20 validators).
+const POSITION_HISTORY_CAPACITY: usize = 65_536;
 
 /// Positions whose author signature and edge constraints have been checked.
 #[derive(Clone, Default)]
@@ -20,12 +25,33 @@ pub(crate) struct EdgeMetadata {
 #[derive(Default)]
 struct Entries {
     positions: HashMap<Digest, (Round, PublicKey)>,
+    position_history: HashMap<Digest, (Round, PublicKey)>,
+    position_history_order: VecDeque<Digest>,
     // Keep the verified target identities with the referring header, even if
     // its target round is collected before its payload becomes available.
     virtual_leader_targets: HashMap<Digest, Vec<Digest>>,
     requested: HashSet<Digest>,
     recovery: HashMap<Digest, Instant>,
     arrived: Vec<Digest>,
+}
+
+impl Entries {
+    fn position(&self, digest: &Digest) -> Option<&(Round, PublicKey)> {
+        self.positions
+            .get(digest)
+            .or_else(|| self.position_history.get(digest))
+    }
+
+    fn record_history(&mut self, digest: Digest, pos: (Round, PublicKey)) {
+        if self.position_history.insert(digest.clone(), pos).is_none() {
+            self.position_history_order.push_back(digest);
+            if self.position_history_order.len() > POSITION_HISTORY_CAPACITY {
+                if let Some(oldest) = self.position_history_order.pop_front() {
+                    self.position_history.remove(&oldest);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) enum EdgeCheck {
@@ -45,7 +71,7 @@ impl EdgeMetadata {
 
     pub fn request_if_missing(&self, digest: &Digest) -> bool {
         let mut entries = self.entries.lock().unwrap();
-        if entries.positions.contains_key(digest) {
+        if entries.position(digest).is_some() {
             return false;
         }
         entries.requested.insert(digest.clone())
@@ -128,7 +154,11 @@ impl EdgeMetadata {
         );
         let previous = header.round - 1;
         let mut entries = self.entries.lock().unwrap();
-        if entries.positions.contains_key(digest) {
+        if entries.position(digest).is_some() {
+            if entries.requested.remove(digest) {
+                entries.arrived.push(digest.clone());
+                self.wake.notify_one();
+            }
             return Ok(EdgeCheck::Verified {
                 virtual_leader_targets: entries
                     .virtual_leader_targets
@@ -141,7 +171,7 @@ impl EdgeMetadata {
         let mut weight = 0;
         let mut missing = Vec::new();
         for digest in &header.parents {
-            match entries.positions.get(digest) {
+            match entries.position(digest) {
                 Some((round, author)) => {
                     ensure!(
                         *round == previous && authors.insert(*author),
@@ -165,7 +195,7 @@ impl EdgeMetadata {
         let virtual_leader =
             (!header.virtual_edges.is_empty()).then(|| committee.leader_for_round(previous));
         for digest in &header.virtual_edges {
-            match entries.positions.get(digest) {
+            match entries.position(digest) {
                 Some((round, author)) => {
                     ensure!(
                         *round == previous,
@@ -182,7 +212,7 @@ impl EdgeMetadata {
             }
         }
         for digest in &header.weak_edges {
-            match entries.positions.get(digest) {
+            match entries.position(digest) {
                 Some((round, _)) => ensure!(
                     *round < previous,
                     DagError::MalformedHeader(header.id.clone())
@@ -191,9 +221,9 @@ impl EdgeMetadata {
             }
         }
         if missing.is_empty() {
-            entries
-                .positions
-                .insert(digest.clone(), (header.round, header.author));
+            let pos = (header.round, header.author);
+            entries.positions.insert(digest.clone(), pos);
+            entries.record_history(digest.clone(), pos);
             if !virtual_leader_targets.is_empty() {
                 entries
                     .virtual_leader_targets
