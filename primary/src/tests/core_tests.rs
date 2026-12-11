@@ -90,6 +90,9 @@ impl Harness {
                 finish_jump_parents: BTreeMap::new(),
                 refresh_finish_round: false,
                 parent_round: 0,
+                highest_seen_round: 0,
+                last_parent_advance: Instant::now(),
+                last_sync_tip_at: None,
                 observed_round_authors: HashSet::new(),
                 leader_wait: LeaderWaitHint::default(),
                 grade_one_certificates: HashMap::new(),
@@ -2665,5 +2668,133 @@ async fn leader_request_falls_back_to_leader_history_after_gc() {
             assert_eq!(to, requestor);
         }
         _ => panic!("Expected historical leader RepairRequest::Proposals"),
+    }
+}
+
+#[tokio::test]
+async fn certified_ready_quorum_fast_forwards_straggler_via_proposer_jump() {
+    let mut h = Harness::new("certified_fast_forward", 0);
+    // Construct 3 round-3 headers referencing fake missing round-2 parents (never delivered to straggler).
+    let missing_r2: BTreeSet<Digest> = [Digest([21; 32]), Digest([22; 32]), Digest([23; 32])]
+        .iter()
+        .cloned()
+        .collect();
+    let mut r3_proposals = Vec::new();
+    for (author, _) in keys().into_iter().take(3) {
+        let mut p = proposal();
+        p.header.author = author;
+        p.header.round = 3;
+        p.header.parents = missing_r2.clone();
+        resign(&mut p);
+        r3_proposals.push(p);
+    }
+
+    // Straggler at parent_round = 0 receives Metadata (payload still syncing in worker) + 2f+1 READY votes.
+    for p in &r3_proposals {
+        h.supply_metadata(&p.header).await;
+        for vote in votes(&p.header, GrbcPhase::Ready).into_iter().take(3) {
+            h.core.process_grbc_vote(vote).await.unwrap();
+        }
+    }
+
+    // Without round-2 parents or local worker batches, straggler must immediately jump to round 4!
+    assert_eq!(h.core.parent_round, 3);
+    let mut saw_jump = false;
+    while let Ok(event) = h.events.try_recv() {
+        if let ConsensusMessage::ProposerJump { from, to } = event {
+            assert_eq!(from, 1);
+            assert_eq!(to, 4);
+            saw_jump = true;
+        }
+    }
+    assert!(saw_jump, "Expected ProposerJump from round 1 to round 4");
+    assert!(
+        h.core.pending_headers.is_empty(),
+        "Certified tip headers must be removed from pending_headers so round-2 ancestors are not chased"
+    );
+    // And local Consensus GradeOne/GradeTwo must NOT be emitted until Stored(header) arrives.
+    assert!(h.core.proposal_headers.is_empty());
+
+    // Once Stored(header) arrives in the background, it admits immediately using certified edge metadata.
+    let first = &r3_proposals[0];
+    h.core
+        .process_stored_proposal(StoredProposalHeader::Stored(first.header.clone(), None))
+        .await
+        .unwrap();
+    assert!(h.core.proposal_headers.contains_key(&first.header.id));
+    assert_eq!(h.grades(), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn sync_tip_request_returns_highest_quorum_round_and_ready_votes() {
+    use futures::StreamExt as _;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let requestor_addr = listener.local_addr().unwrap();
+    let requestor = keys()[1].0;
+    let mut c = committee();
+    c.authorities
+        .get_mut(&requestor)
+        .unwrap()
+        .primary
+        .primary_to_primary = requestor_addr;
+
+    let mut h = Harness::with_committee("sync_tip_response", 0, c);
+    let r1: Vec<_> = crate::common::headers()
+        .into_iter()
+        .take(3)
+        .map(|header| Proposal { header })
+        .collect();
+    for p in &r1 {
+        h.core.process_proposal(p.clone()).await.unwrap();
+        for vote in votes(&p.header, GrbcPhase::Ready).into_iter().skip(1).take(2) {
+            h.core.process_grbc_vote(vote).await.unwrap();
+        }
+    }
+    let r1_digests: BTreeSet<_> = r1.iter().map(|p| p.block().digest()).collect();
+    let mut r2_blocks = Vec::new();
+    for (author, _) in keys().into_iter().take(3) {
+        let mut p = proposal();
+        p.header.author = author;
+        p.header.round = 2;
+        p.header.parents = r1_digests.clone();
+        resign(&mut p);
+        h.core.process_proposal(p.clone()).await.unwrap();
+        for vote in votes(&p.header, GrbcPhase::Ready).into_iter().skip(1).take(2) {
+            h.core.process_grbc_vote(vote).await.unwrap();
+        }
+        r2_blocks.push(p.block());
+    }
+    h.core
+        .process_consensus_command(ConsensusCommand::Accepted(r2_blocks.clone()))
+        .await
+        .unwrap();
+
+    // Straggler at round 0 asks for tip -> peer replies with round 2 digests + its local READY votes.
+    h.core
+        .process_primary_message(PrimaryMessage::SyncTipRequest(0, requestor))
+        .await
+        .unwrap();
+    let (socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stream = Framed::new(socket, LengthDelimitedCodec::new());
+    let wire = timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match bincode::deserialize::<PrimaryMessage>(&wire).unwrap() {
+        PrimaryMessage::SyncTipResponse(tip_round, digests, ready_votes) => {
+            assert_eq!(tip_round, 2);
+            assert_eq!(digests.len(), 3);
+            assert_eq!(ready_votes.len(), 3);
+            assert!(ready_votes.iter().all(|v| v.phase == GrbcPhase::Ready));
+        }
+        other => panic!("Expected SyncTipResponse, got {:?}", other),
     }
 }

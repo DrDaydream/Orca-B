@@ -64,6 +64,10 @@ pub enum PrimaryMessage {
     CertificatesRequest(Vec<Digest>, /* requestor */ PublicKey),
     /// Request saved ECHO/READY votes for a locally available header.
     VotesRequest(Vec<Digest>, /* requestor */ PublicKey),
+    /// Ask peers for their highest quorum-certified tip round for fast catch-up.
+    SyncTipRequest(Round, /* requestor */ PublicKey),
+    /// Reply with highest quorum round, its block digests, and local READY votes.
+    SyncTipResponse(Round, Vec<Digest>, Vec<GrbcVote>),
 }
 
 /// The messages sent by the primary to its workers.

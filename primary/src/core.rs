@@ -51,6 +51,12 @@ const REPAIR_FANOUT: usize = 3;
 const REPAIR_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 /// Bounded historical leader index retained across `gc_depth` for late ABA leader recovery.
 const LEADER_HISTORY_CAPACITY: usize = 4_096;
+/// Stall duration before a node proactively asks peers for their highest quorum tip.
+const SYNC_TIP_STALL_THRESHOLD: Duration = Duration::from_secs(2);
+/// Minimum interval between outbound `SyncTipRequest` probes.
+const SYNC_TIP_COOLDOWN: Duration = Duration::from_secs(2);
+/// Number of random peers probed per `SyncTipRequest`.
+const SYNC_TIP_FANOUT: usize = 2;
 
 #[derive(Default)]
 struct SavedVotes {
@@ -160,6 +166,12 @@ pub struct Core {
     refresh_finish_round: bool,
     /// Highest parent round published to the proposer.
     parent_round: Round,
+    /// Highest authenticated round observed from headers or verified votes.
+    highest_seen_round: Round,
+    /// Last instant `parent_round` advanced (used to trigger `SyncTipRequest`).
+    last_parent_advance: Instant,
+    /// Last instant a `SyncTipRequest` probe was sent.
+    last_sync_tip_at: Option<Instant>,
     /// Authors observed alive via authenticated headers, votes, or grade-1 records.
     observed_round_authors: HashSet<(Round, PublicKey)>,
     /// Shared hint telling `Proposer` when an observed leader is still missing from `parents`.
@@ -253,6 +265,9 @@ impl Core {
                 finish_jump_parents: BTreeMap::new(),
                 refresh_finish_round: false,
                 parent_round: 0,
+                highest_seen_round: 0,
+                last_parent_advance: Instant::now(),
+                last_sync_tip_at: None,
                 observed_round_authors: HashSet::new(),
                 leader_wait,
                 grade_one_certificates: HashMap::new(),
@@ -304,6 +319,7 @@ impl Core {
 
     async fn process_stored_proposal(&mut self, stored: StoredProposalHeader) -> DagResult<()> {
         let (header, stored, block_digest) = stored.enter_core();
+        self.highest_seen_round = self.highest_seen_round.max(header.round);
         if header.round >= self.gc_round {
             self.observed_round_authors
                 .insert((header.round, header.author));
@@ -334,10 +350,11 @@ impl Core {
         }
         if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
             pending.stored |= stored;
-            return Ok(());
+            return self.try_certified_fast_forward(&block_digest).await;
         }
-        self.admit_header(block_digest, PendingHeader { header, stored })
-            .await
+        self.admit_header(block_digest.clone(), PendingHeader { header, stored })
+            .await?;
+        self.try_certified_fast_forward(&block_digest).await
     }
 
     // A digest authenticates the target's identity and round. Consult persisted
@@ -858,6 +875,7 @@ impl Core {
     }
 
     async fn apply_verified_grbc_vote(&mut self, vote: VerifiedGrbcVote) -> DagResult<()> {
+        self.highest_seen_round = self.highest_seen_round.max(vote.round);
         if vote.round >= self.gc_round {
             self.observed_round_authors.insert((vote.round, vote.origin));
         }
@@ -873,7 +891,14 @@ impl Core {
             {
                 return Ok(());
             }
+            let is_ready = vote.phase == GrbcPhase::Ready;
             pending.push(vote.clone());
+            if is_ready {
+                self.try_certified_fast_forward(&digest).await?;
+                if self.proposal_headers.contains_key(&vote.id) {
+                    return Ok(());
+                }
+            }
             if self.awaiting_payload.contains_key(&digest)
                 || self
                     .pending_headers
@@ -901,6 +926,97 @@ impl Core {
             // a validated instance crosses a threshold that can advance GRBC.
             let header = self.proposal_headers[&vote.id].clone();
             self.evaluate_grbc(&header).await?;
+        }
+        Ok(())
+    }
+
+    /// Protocol 1 + Protocol 2: When a lagging node holds an authenticated header at
+    /// `round >= parent_round + 2` (or an active jumped round) backed by a `2f+1`
+    /// verified READY quorum (`FinishCert`), bypass intermediate edge-metadata recursion
+    /// and advance `finish_jump_parents` / `echo_parents` immediately without blocking
+    /// on slow historical worker batches. Local Consensus delivery (`Observed`/`GradeOne`/
+    /// `GradeTwo`) and local voting still strictly require `Stored(header)` from HeaderWaiter.
+    async fn try_certified_fast_forward(&mut self, block_digest: &Digest) -> DagResult<()> {
+        let header = match self
+            .awaiting_payload
+            .get(block_digest)
+            .or_else(|| self.pending_headers.get(block_digest).map(|p| &p.header))
+        {
+            Some(header) => header.clone(),
+            None => return Ok(()),
+        };
+        if header.round < self.gc_round
+            || self.completed.contains(&header.id)
+            || self.proposal_headers.contains_key(&header.id)
+        {
+            return Ok(());
+        }
+        let is_jump_round = header.round >= self.parent_round.saturating_add(2)
+            || (header.round == self.parent_round && self.refresh_finish_round);
+        if !is_jump_round {
+            return Ok(());
+        }
+        let ready_weight: Stake = match self.pending_votes.get(&header.id) {
+            Some(votes) => {
+                let mut voters = HashSet::new();
+                votes
+                    .iter()
+                    .filter(|v| {
+                        v.phase == GrbcPhase::Ready
+                            && v.round == header.round
+                            && v.origin == header.author
+                            && v.id == header.id
+                            && voters.insert(v.author)
+                    })
+                    .map(|v| self.committee.stake(&v.author))
+                    .sum()
+            }
+            None => 0,
+        };
+        if ready_weight < self.quorum_threshold {
+            return Ok(());
+        }
+
+        // Protocol 2: Exempt certified tip blocks from recursive intermediate edge checks.
+        self.synchronizer
+            .edges
+            .register_certified(block_digest, &header);
+
+        let removed_pending = self.pending_headers.remove(block_digest);
+        if let Some(ref pending) = removed_pending {
+            for dep in pending
+                .header
+                .parents
+                .iter()
+                .chain(&pending.header.weak_edges)
+                .chain(&pending.header.virtual_edges)
+            {
+                if let Some(waiters) = self.metadata_waiters.get_mut(dep) {
+                    waiters.remove(block_digest);
+                    if waiters.is_empty() {
+                        self.metadata_waiters.remove(dep);
+                        self.edge_retry_at.remove(dep);
+                    }
+                }
+            }
+        }
+
+        if let Some(pending) = removed_pending {
+            if pending.stored {
+                return self.admit_header(block_digest.clone(), pending).await;
+            }
+        }
+
+        // Protocol 1: Unlock ECHO for `header.round + 1` and feed `finish_jump_parents`
+        // so the lagging node can jump straight to the live tip once a quorum is certified.
+        self.echo_parents.finish(block_digest.clone(), header.round);
+        let row = self.finish_jump_parents.entry(header.round).or_default();
+        if let std::collections::btree_map::Entry::Vacant(slot) = row.authors.entry(header.author) {
+            slot.insert(block_digest.clone());
+            row.stake += self.committee.stake(&header.author);
+        }
+        if row.stake >= self.quorum_threshold {
+            self.publish_parent_set(header.round).await;
         }
         Ok(())
     }
@@ -1067,6 +1183,33 @@ impl Core {
             .extend(handlers);
     }
 
+    fn send_repair_request_to_random_peers(
+        &mut self,
+        message: PrimaryMessage,
+        round: Round,
+        fanout: usize,
+    ) {
+        let mut addresses: Vec<_> = self
+            .committee
+            .others_primaries(&self.name)
+            .iter()
+            .map(|(_, authority)| authority.primary_to_primary)
+            .collect();
+        if addresses.len() > fanout {
+            addresses.shuffle(&mut rand::thread_rng());
+            addresses.truncate(fanout);
+        }
+        if addresses.is_empty() {
+            return;
+        }
+        let bytes = bincode::serialize(&message).expect("Failed to serialize sync request");
+        let (handlers, _) = try_broadcast(&mut self.network, addresses, Bytes::from(bytes));
+        self.cancel_handlers
+            .entry(round)
+            .or_default()
+            .extend(handlers);
+    }
+
     async fn record_completed(&mut self, block: &Certificate) -> DagResult<bool> {
         if self.completed.contains(&block.header.id) {
             return Ok(false);
@@ -1195,6 +1338,8 @@ impl Core {
                                     .iter()
                                     .chain(&block.header.weak_edges),
                             );
+                        } else if let Some(header) = self.awaiting_payload.get(digest) {
+                            visit.extend(header.parents.iter().chain(&header.weak_edges));
                         }
                     }
                 }
@@ -1228,6 +1373,7 @@ impl Core {
                 ConsensusMessage::RoundAdvanced(to)
             };
             self.parent_round = round;
+            self.last_parent_advance = Instant::now();
             self.tx_consensus
                 .send(advance)
                 .await
@@ -1259,6 +1405,13 @@ impl Core {
             }
             PrimaryMessage::LeaderRequest(round, leader, requestor) => {
                 self.process_leader_request(round, leader, requestor).await
+            }
+            PrimaryMessage::SyncTipRequest(peer_round, requestor) => {
+                self.process_sync_tip_request(peer_round, requestor)
+            }
+            PrimaryMessage::SyncTipResponse(tip_round, digests, ready_votes) => {
+                self.process_sync_tip_response(tip_round, digests, ready_votes)
+                    .await
             }
             _ => panic!("Unexpected core message"),
         }
@@ -1379,6 +1532,163 @@ impl Core {
     #[cfg(test)]
     async fn process_primary_burst(&mut self, first: Option<PrimaryMessage>) -> DagResult<()> {
         self.service_ready_inputs(first, None, None).await
+    }
+
+    fn maybe_request_sync_tip(&mut self) {
+        let behind = self.highest_seen_round >= self.parent_round.saturating_add(2);
+        let stalled = self.parent_round > 0
+            && self.last_parent_advance.elapsed() >= SYNC_TIP_STALL_THRESHOLD;
+        if !behind && !stalled {
+            return;
+        }
+        if self
+            .last_sync_tip_at
+            .map_or(false, |last| last.elapsed() < SYNC_TIP_COOLDOWN)
+        {
+            return;
+        }
+        self.last_sync_tip_at = Some(Instant::now());
+        self.send_repair_request_to_random_peers(
+            PrimaryMessage::SyncTipRequest(self.parent_round, self.name),
+            self.parent_round.saturating_add(1),
+            SYNC_TIP_FANOUT,
+        );
+    }
+
+    fn process_sync_tip_request(
+        &mut self,
+        peer_round: Round,
+        requestor: PublicKey,
+    ) -> DagResult<()> {
+        if requestor == self.name || self.committee.primary(&requestor).is_err() {
+            return Ok(());
+        }
+        let min_round = peer_round.saturating_add(2);
+        let accepted_tip = self
+            .accepted
+            .iter()
+            .rev()
+            .find(|(&round, row)| {
+                round >= min_round
+                    && row
+                        .keys()
+                        .map(|author| self.committee.stake(author))
+                        .sum::<Stake>()
+                        >= self.quorum_threshold
+            })
+            .map(|(&round, row)| (round, row.values().cloned().collect::<Vec<_>>()));
+        let jump_tip = self
+            .finish_jump_parents
+            .iter()
+            .rev()
+            .find(|(&round, row)| round >= min_round && row.stake >= self.quorum_threshold)
+            .map(|(&round, row)| (round, row.authors.values().cloned().collect::<Vec<_>>()));
+        let tip = match (accepted_tip, jump_tip) {
+            (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((tip_round, digests)) = tip else {
+            return Ok(());
+        };
+        let mut ready_votes = Vec::with_capacity(digests.len());
+        for digest in &digests {
+            if let Some(votes) = self.shared_local_votes.get(digest) {
+                for vote in votes {
+                    if vote.phase == GrbcPhase::Ready {
+                        ready_votes.push(vote);
+                    }
+                }
+            } else if let Some(saved) = self.local_votes.get(digest) {
+                for vote in &saved.votes {
+                    if vote.phase == GrbcPhase::Ready {
+                        ready_votes.push(vote.clone());
+                    }
+                }
+            }
+        }
+        self.send_repair_request(
+            PrimaryMessage::SyncTipResponse(tip_round, digests.clone(), ready_votes),
+            tip_round,
+            Some(requestor),
+        );
+        match self
+            .tx_cert_requests
+            .try_send(crate::helper::RepairRequest::Proposals(digests, requestor))
+        {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                panic!("Repair helper stopped")
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_sync_tip_response(
+        &mut self,
+        tip_round: Round,
+        mut digests: Vec<Digest>,
+        ready_votes: Vec<GrbcVote>,
+    ) -> DagResult<()> {
+        if tip_round < self.gc_round || tip_round < self.parent_round.saturating_add(2) {
+            return Ok(());
+        }
+        let max_items = self.committee.size();
+        digests.truncate(max_items);
+        let filtered_votes: Vec<GrbcVote> = ready_votes
+            .into_iter()
+            .filter(|v| v.phase == GrbcPhase::Ready && v.round == tip_round)
+            .take(max_items)
+            .collect();
+        if !filtered_votes.is_empty() {
+            for verified in
+                VerifiedGrbcVote::verify_batch(filtered_votes, &self.committee, &self.vote_verifier)
+            {
+                match verified {
+                    Ok(vote) => match self.apply_verified_grbc_vote(vote).await {
+                        Err(error @ DagError::StoreError(_)) => return Err(error),
+                        Err(error) => warn!("Ignoring SyncTip vote: {}", error),
+                        Ok(()) => (),
+                    },
+                    Err(error) => warn!("Ignoring invalid SyncTip vote: {}", error),
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut need_headers = Vec::new();
+        let mut need_votes = Vec::new();
+        for digest in digests {
+            if self.echo_parents.is_finished(&digest) {
+                continue;
+            }
+            if self
+                .missing_retry_at
+                .get(&digest)
+                .map_or(false, |last| last.elapsed() < REPAIR_RETRY_COOLDOWN)
+            {
+                continue;
+            }
+            self.missing_retry_at.insert(digest.clone(), now);
+            if self.awaiting_payload.contains_key(&digest)
+                || self.pending_headers.contains_key(&digest)
+            {
+                need_votes.push(digest);
+            } else {
+                need_headers.push(digest);
+            }
+        }
+        if !need_headers.is_empty() {
+            self.request_proposals(need_headers, tip_round, None);
+        }
+        if !need_votes.is_empty() {
+            self.send_repair_request(
+                PrimaryMessage::VotesRequest(need_votes, self.name),
+                tip_round,
+                None,
+            );
+        }
+        Ok(())
     }
 
     fn retry_edge_metadata(&mut self) {
@@ -1513,6 +1823,7 @@ impl Core {
                 _ = metadata_ready.notified() => self.resume_metadata_waiters().await,
                 _ = repair.tick() => {
                     self.clean_edge_metadata(self.gc_round);
+                    self.maybe_request_sync_tip();
                     self.retry_parent_finishes();
                     self.retry_edge_metadata();
                     self.retry_missing_proposals().await;

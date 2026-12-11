@@ -106,6 +106,20 @@ impl EdgeMetadata {
         std::mem::take(&mut self.entries.lock().unwrap().arrived)
     }
 
+    /// Register a header position backed by a `2f+1` READY quorum (`FinishCert`),
+    /// allowing a lagging node to fast-forward past intermediate historical rounds
+    /// without recursively fetching every ancestor's edge metadata first.
+    pub fn register_certified(&self, digest: &Digest, header: &Header) {
+        let mut entries = self.entries.lock().unwrap();
+        let pos = (header.round, header.author);
+        entries.positions.insert(digest.clone(), pos);
+        entries.record_history(digest.clone(), pos);
+        if entries.requested.remove(digest) {
+            entries.arrived.push(digest.clone());
+            self.wake.notify_one();
+        }
+    }
+
     pub fn clean(
         &self,
         oldest: Round,
