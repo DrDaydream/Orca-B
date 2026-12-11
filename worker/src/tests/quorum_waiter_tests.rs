@@ -40,14 +40,14 @@ async fn wait_for_quorum() {
 
     // Forward the batch along with the handlers to the `QuorumWaiter`.
     let message = QuorumWaiterMessage {
-        batch: Bytes::from(serialized.clone()),
+        batch: serialized.clone(),
         handlers: names.into_iter().zip(handlers.into_iter()).collect(),
     };
     tx_message.send(message).await.unwrap();
 
     // Wait for the `QuorumWaiter` to gather enough acknowledgements and output the batch.
     let output = rx_batch.recv().await.unwrap();
-    assert_eq!(output.as_ref(), serialized.as_slice());
+    assert_eq!(output, serialized);
 
     // Ensure the other listeners correctly received the batch.
     assert!(try_join_all(listener_handles).await.is_ok());
@@ -78,7 +78,7 @@ async fn fast_batch_bypasses_slow_in_flight_batch() {
         slow_senders.push(tx);
         slow_handlers.push((*peer, rx));
     }
-    let slow_batch = Bytes::from(vec![1u8; 16]);
+    let slow_batch = vec![1u8; 16];
     tx_message
         .send(QuorumWaiterMessage {
             batch: slow_batch.clone(),
@@ -94,7 +94,7 @@ async fn fast_batch_bypasses_slow_in_flight_batch() {
         let _ = tx.send(Bytes::from("Ack"));
         fast_handlers.push((*peer, rx));
     }
-    let fast_batch = Bytes::from(vec![2u8; 16]);
+    let fast_batch = vec![2u8; 16];
     tx_message
         .send(QuorumWaiterMessage {
             batch: fast_batch.clone(),

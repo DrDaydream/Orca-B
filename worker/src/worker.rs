@@ -274,6 +274,9 @@ impl MessageHandler for TxReceiverHandler {
             .send(message.to_vec())
             .await
             .expect("Failed to send transaction");
+
+        // Give the change to schedule other tasks.
+        tokio::task::yield_now().await;
         Ok(())
     }
 }
@@ -331,13 +334,13 @@ impl MessageHandler for WorkerReceiverHandler {
         let _ = writer.send(Bytes::from("Ack")).await;
 
         // Classify by bincode enum variant tag (0 = Batch, 1 = BatchRequest) so
-        // 500 KB batches avoid per-transaction slice allocations and copies on the receive path.
+        // 500 KB batches avoid per-transaction slice allocations on the receive path.
         if serialized.len() >= 4
             && u32::from_le_bytes([serialized[0], serialized[1], serialized[2], serialized[3]]) == 0
         {
             if validate_batch_frame(&serialized) {
                 self.tx_processor
-                    .send(serialized)
+                    .send(serialized.to_vec())
                     .await
                     .expect("Failed to send batch");
             } else {
@@ -350,7 +353,7 @@ impl MessageHandler for WorkerReceiverHandler {
         match bincode::deserialize(&serialized) {
             Ok(ReceivedWorkerMessage::Batch(..)) => self
                 .tx_processor
-                .send(serialized)
+                .send(serialized.to_vec())
                 .await
                 .expect("Failed to send batch"),
             Ok(ReceivedWorkerMessage::BatchRequest(missing, requestor)) => self

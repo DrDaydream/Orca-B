@@ -156,21 +156,3 @@ async fn primary_store_round_trips_values() {
     primary.write(vec![1, 2], vec![3, 4]).await;
     assert_eq!(primary.read(vec![1, 2]).await.unwrap(), Some(vec![3, 4]));
 }
-
-#[tokio::test]
-async fn write_bytes_persists_and_wakes_waiter() {
-    let path = format!(".db_test_write_bytes_{}", std::process::id());
-    let _ = fs::remove_dir_all(&path);
-    let mut store = Store::new(&path).unwrap();
-
-    let key = vec![9, 8, 7];
-    let payload = Bytes::from_static(b"zero-copy-batch");
-
-    let mut reader = store.clone();
-    let read_key = key.clone();
-    let waiter = tokio::spawn(async move { reader.notify_read(read_key).await.unwrap() });
-
-    store.write_bytes(key.clone(), payload.clone()).await;
-    assert_eq!(waiter.await.unwrap(), payload.as_ref());
-    assert_eq!(store.read(key).await.unwrap(), Some(payload.to_vec()));
-}

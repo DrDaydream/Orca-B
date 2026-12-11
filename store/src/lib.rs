@@ -1,5 +1,4 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use bytes::Bytes;
 use rocksdb::{Direction, IteratorMode};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -19,7 +18,6 @@ type ReadWaiters = HashMap<Key, VecDeque<oneshot::Sender<StoreResult<Value>>>>;
 
 pub enum StoreCommand {
     Write(Key, Value),
-    WriteBytes(Key, Bytes),
     WriteBatch(Vec<(Key, Value)>),
     WriteBatchIfAbsent(BTreeMap<Key, Value>, oneshot::Sender<StoreResult<usize>>),
     RestoreWorkerReceipts(oneshot::Sender<StoreResult<()>>),
@@ -90,9 +88,6 @@ impl Store {
                 match command {
                     StoreCommand::Write(key, value) => {
                         Self::put_with_options(&db, &mut obligations, key, value, &write_opts);
-                    }
-                    StoreCommand::WriteBytes(key, value) => {
-                        Self::put_bytes_with_options(&db, &mut obligations, key, value, &write_opts);
                     }
                     StoreCommand::WriteBatch(entries) => {
                         Self::put_batch(&db, &mut obligations, entries, &write_opts);
@@ -216,29 +211,6 @@ impl Store {
         }
     }
 
-    fn put_bytes_with_options(
-        db: &rocksdb::DB,
-        obligations: &mut ReadWaiters,
-        key: Key,
-        value: Bytes,
-        write_opts: &rocksdb::WriteOptions,
-    ) {
-        if let Err(error) = db.put_opt(&key, value.as_ref(), write_opts) {
-            log::error!(
-                "RocksDB write failed in {} for key {:?}: {}",
-                db.path().display(),
-                key,
-                error
-            );
-        }
-        if let Some(mut senders) = obligations.remove(&key) {
-            let owned = value.to_vec();
-            while let Some(sender) = senders.pop_front() {
-                let _ = sender.send(Ok(owned.clone()));
-            }
-        }
-    }
-
     /// Upgrade the primary's receipt keys from the first digest-proposal release.
     /// This command is enqueued before primary startup. Each chunk and the final marker
     /// can be safely replayed if the process stops partway through the scan.
@@ -280,12 +252,6 @@ impl Store {
     pub async fn write(&mut self, key: Key, value: Value) {
         if let Err(e) = self.channel.send(StoreCommand::Write(key, value)).await {
             panic!("Failed to send Write command to store: {}", e);
-        }
-    }
-
-    pub async fn write_bytes(&mut self, key: Key, value: Bytes) {
-        if let Err(e) = self.channel.send(StoreCommand::WriteBytes(key, value)).await {
-            panic!("Failed to send WriteBytes command to store: {}", e);
         }
     }
 
