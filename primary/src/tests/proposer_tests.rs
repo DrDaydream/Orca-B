@@ -138,3 +138,101 @@ async fn proposal_carries_seventy_eight_batch_references_as_header_metadata() {
     assert_eq!(&wire[4..], &bincode::serialize(&header).unwrap()[..]);
     assert!(wire.len() < 4096);
 }
+
+#[tokio::test]
+async fn round_two_proposes_immediately_when_parents_and_batch_are_ready() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(4);
+    let (tx_batches, rx_batches) = channel(4);
+    let (tx_headers, mut rx_headers) = channel(4);
+
+    Proposer::spawn(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 1_000,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+    );
+
+    // Move directly to round 2 by delivering round-1 parents before round 1 seals,
+    // plus one single 32-byte digest (< header_size) and huge max_header_delay.
+    let parent = Digest([11; 32]);
+    let batch = Digest([22; 32]);
+    tx_parents
+        .send((vec![parent.clone()], Vec::new(), Vec::new(), 1))
+        .await
+        .unwrap();
+    tx_batches.send((batch.clone(), 0)).await.unwrap();
+
+    let header = tokio::time::timeout(Duration::from_millis(500), rx_headers.recv())
+        .await
+        .expect("Proposer should not idle behind max_header_delay once parents and batch are ready")
+        .unwrap();
+    assert_eq!(header.round, 2);
+    assert!(header.parents.contains(&parent));
+    assert_eq!(header.payload.get(&batch), Some(&0));
+}
+
+#[tokio::test]
+async fn leader_aware_wait_holds_for_observed_leader_and_releases_on_arrival() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(4);
+    let (tx_batches, rx_batches) = channel(4);
+    let (tx_headers, mut rx_headers) = channel(4);
+    let leader_wait = LeaderWaitHint::default();
+
+    Proposer::spawn_with_leader_wait(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 1_000,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+        leader_wait.clone(),
+    );
+
+    // Core signals that round-1 leader was observed alive but is not yet in parents.
+    let p1 = Digest([31; 32]);
+    let leader_parent = Digest([32; 32]);
+    let batch = Digest([33; 32]);
+    leader_wait.update(1, true);
+    tx_parents
+        .send((vec![p1.clone()], Vec::new(), Vec::new(), 1))
+        .await
+        .unwrap();
+    tx_batches.send((batch.clone(), 0)).await.unwrap();
+
+    // Must briefly wait rather than immediately proposing without the leader.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), rx_headers.recv())
+            .await
+            .is_err(),
+        "Proposer should hold briefly while observed leader is still joining parents"
+    );
+
+    // Once the leader joins parents and Core clears the wait hint, propose immediately.
+    leader_wait.update(1, false);
+    tx_parents
+        .send((
+            vec![p1.clone(), leader_parent.clone()],
+            Vec::new(),
+            Vec::new(),
+            1,
+        ))
+        .await
+        .unwrap();
+
+    let header = tokio::time::timeout(Duration::from_millis(500), rx_headers.recv())
+        .await
+        .expect("Proposer did not release immediately when leader entered parents")
+        .unwrap();
+    assert_eq!(header.round, 2);
+    assert!(header.parents.contains(&p1));
+    assert!(header.parents.contains(&leader_parent));
+    assert_eq!(header.payload.get(&batch), Some(&0));
+}

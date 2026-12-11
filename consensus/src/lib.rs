@@ -964,12 +964,12 @@ impl Consensus {
                 .unwrap_or_default();
             if !dirty.is_empty() {
                 for q in dirty {
-                    let one_active = q
-                        .checked_sub(1)
-                        .map_or(false, |r| state.aba_instances.contains_key(&r));
-                    let two_active = q
-                        .checked_sub(2)
-                        .map_or(false, |r| state.aba_instances.contains_key(&r));
+                    let one_active = q.checked_sub(1).map_or(false, |r| {
+                        state.aba_instances.contains_key(&r) || state.buffered_aba.contains_key(&r)
+                    });
+                    let two_active = q.checked_sub(2).map_or(false, |r| {
+                        state.aba_instances.contains_key(&r) || state.buffered_aba.contains_key(&r)
+                    });
                     self.evaluate_commit_rule_one(q, &mut state, one_active)
                         .await;
                     self.evaluate_commit_rule_two(q, &mut state, two_active)
@@ -1167,15 +1167,22 @@ impl Consensus {
                             .filter(|round| state.observed_by_round.contains_key(round)),
                     );
                 }
-                self.ensure_aba_instance(observed_round, &mut state).await;
             }
             if let Some(prefix) = state.leader_prefix.as_mut() {
                 affected_rounds.extend(prefix.take_dirty());
             }
             for support_round in affected_rounds {
-                self.evaluate_commit_rule_one(support_round, &mut state, true)
+                // Lazy ABA start: fast-path Rule 1/2 commits retain their LockWitness
+                // and stay silent on ABA unless a peer already started ABA for that round.
+                let one_active = support_round.checked_sub(1).map_or(false, |r| {
+                    state.aba_instances.contains_key(&r) || state.buffered_aba.contains_key(&r)
+                });
+                let two_active = support_round.checked_sub(2).map_or(false, |r| {
+                    state.aba_instances.contains_key(&r) || state.buffered_aba.contains_key(&r)
+                });
+                self.evaluate_commit_rule_one(support_round, &mut state, one_active)
                     .await;
-                self.evaluate_commit_rule_two(support_round, &mut state, true)
+                self.evaluate_commit_rule_two(support_round, &mut state, two_active)
                     .await;
             }
             self.resolve_requested_leaders(&mut state).await;
@@ -1317,12 +1324,36 @@ impl Consensus {
             {
                 return;
             }
-            state
-                .buffered_aba
-                .entry(instance)
-                .or_default()
-                .push((sender, message));
-            return;
+            let can_wake = state.lock_witnesses.contains_key(&instance)
+                || state.direct_commit_ready.contains(&instance)
+                || state.observed_by_round.contains_key(&instance)
+                || instance <= state.highest_entered_round;
+            if !can_wake {
+                state
+                    .buffered_aba
+                    .entry(instance)
+                    .or_default()
+                    .push((sender, message));
+                return;
+            }
+            Box::pin(self.ensure_aba_instance(instance, state)).await;
+            if !state.aba_inputs.contains(&instance) && !state.aba_decisions.contains_key(&instance)
+            {
+                if state.lock_witnesses.contains_key(&instance) {
+                    Box::pin(self.offer_aba_input(instance, BinaryValue::One, state)).await;
+                } else if instance <= state.zero_input_checked_through {
+                    Box::pin(self.evaluate_aba_r_plus_two_input(instance, state)).await;
+                    if !state.aba_inputs.contains(&instance)
+                        && !state.aba_decisions.contains_key(&instance)
+                        && self.unobserved_virtual_leader_target(instance, state).is_none()
+                    {
+                        Box::pin(self.offer_aba_input(instance, BinaryValue::Zero, state)).await;
+                    }
+                }
+            }
+            if !state.aba_instances.contains_key(&instance) {
+                return;
+            }
         }
         if let AbaMessageKind::Locked(phase, ref witness) = message.kind {
             if let Some(known) = state.lock_witnesses.get(&instance) {
@@ -1575,7 +1606,11 @@ impl Consensus {
     }
 
     async fn evaluate_aba_r_plus_two_input(&mut self, leader_round: Round, state: &mut State) {
-        if state.aba_inputs.contains(&leader_round) {
+        let aba_requested = state.aba_instances.contains_key(&leader_round)
+            || state.buffered_aba.contains_key(&leader_round);
+        if state.aba_inputs.contains(&leader_round)
+            || (!aba_requested && state.direct_commit_ready.contains(&leader_round))
+        {
             state.pending_aba_evidence.remove(&leader_round);
             return;
         }
@@ -1723,11 +1758,17 @@ impl Consensus {
             if support_stake < self.committee.quorum_threshold() {
                 break;
             }
+            let aba_requested = state.aba_instances.contains_key(&leader_round)
+                || state.buffered_aba.contains_key(&leader_round);
             if !state.aba_inputs.contains(&leader_round) {
-                self.evaluate_commit_rule_one(leader_round + 1, state, true)
+                self.evaluate_commit_rule_one(leader_round + 1, state, aba_requested)
                     .await;
-                self.evaluate_commit_rule_two(leader_round + 2, state, true)
+                self.evaluate_commit_rule_two(leader_round + 2, state, aba_requested)
                     .await;
+            }
+            if state.direct_commit_ready.contains(&leader_round) && !aba_requested {
+                next_checked = leader_round;
+                continue;
             }
             if !state.aba_inputs.contains(&leader_round) {
                 let witness = self

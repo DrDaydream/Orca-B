@@ -11,7 +11,7 @@ use crate::primary::{PrimaryMessage, Round};
 use crate::proposal_processor::{
     prepare_remote_header, try_broadcast, ProposalTracker, StoredProposalHeader,
 };
-use crate::proposer::ProposerMessage;
+use crate::proposer::{LeaderWaitHint, ProposerMessage};
 use crate::synchronizer::Synchronizer;
 use crate::verified_vote::{VerifiedGrbcVote, VotePruneFilter};
 use crate::vote_sender::VoteDispatch;
@@ -137,6 +137,10 @@ pub struct Core {
     refresh_finish_round: bool,
     /// Highest parent round published to the proposer.
     parent_round: Round,
+    /// Authors observed alive via authenticated headers, votes, or grade-1 records.
+    observed_round_authors: HashSet<(Round, PublicKey)>,
+    /// Shared hint telling `Proposer` when an observed leader is still missing from `parents`.
+    leader_wait: LeaderWaitHint,
     /// Local records delivered after the ECHO quorum or READY relay threshold.
     grade_one_certificates: HashMap<Digest, DeliveredGradeOne>,
     /// Header IDs whose broadcast no longer needs local processing.
@@ -168,6 +172,7 @@ impl Core {
         tx_cert_requests: Sender<crate::helper::RepairRequest>,
         tx_consensus: ConsensusSender,
         tx_proposer: Sender<ProposerMessage>,
+        leader_wait: LeaderWaitHint,
         rx_consensus: Receiver<ConsensusCommand>,
         tx_cleanup: tokio::sync::watch::Sender<Round>,
     ) {
@@ -217,6 +222,8 @@ impl Core {
                 finish_jump_parents: BTreeMap::new(),
                 refresh_finish_round: false,
                 parent_round: 0,
+                observed_round_authors: HashSet::new(),
+                leader_wait,
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
                 causal_edges: HashMap::new(),
@@ -266,6 +273,10 @@ impl Core {
 
     async fn process_stored_proposal(&mut self, stored: StoredProposalHeader) -> DagResult<()> {
         let (header, stored, block_digest) = stored.enter_core();
+        if header.round >= self.gc_round {
+            self.observed_round_authors
+                .insert((header.round, header.author));
+        }
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
             self.synchronizer.edges.finish_recovery(&block_digest);
             return Ok(());
@@ -765,6 +776,9 @@ impl Core {
     }
 
     async fn apply_verified_grbc_vote(&mut self, vote: VerifiedGrbcVote) -> DagResult<()> {
+        if vote.round >= self.gc_round {
+            self.observed_round_authors.insert((vote.round, vote.origin));
+        }
         if self.is_redundant_vote(&vote) {
             return Ok(());
         }
@@ -890,6 +904,10 @@ impl Core {
             .grade_one(block.clone())
             .await
             .expect("Failed to deliver READY");
+        if header.round >= self.gc_round {
+            self.observed_round_authors
+                .insert((header.round, header.author));
+        }
         self.grade_one_certificates
             .insert(digest, DeliveredGradeOne { block, sequence });
         if header.round == self.parent_round {
@@ -1129,6 +1147,10 @@ impl Core {
                 .await
                 .expect("Failed to notify consensus of round advancement");
         }
+        let leader = self.committee.leader_for_round(round);
+        let leader_alive_missing = !row.contains_key(&leader)
+            && self.observed_round_authors.contains(&(round, leader));
+        self.leader_wait.update(round, leader_alive_missing);
         self.tx_proposer
             .send((parents, weak_edges, virtual_edges, round))
             .await
@@ -1499,6 +1521,9 @@ impl Core {
         let oldest_jump_round = gc_round.max(self.parent_round);
         self.finish_jump_parents
             .retain(|round, _| *round >= oldest_jump_round);
+        self.observed_round_authors
+            .retain(|(round, _)| *round >= gc_round);
+        self.leader_wait.clean(gc_round);
 
         if let Some(prune) = &self.vote_prune {
             prune.clean(gc_round);

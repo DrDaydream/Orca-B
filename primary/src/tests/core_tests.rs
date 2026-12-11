@@ -83,6 +83,8 @@ impl Harness {
                 finish_jump_parents: BTreeMap::new(),
                 refresh_finish_round: false,
                 parent_round: 0,
+                observed_round_authors: HashSet::new(),
+                leader_wait: LeaderWaitHint::default(),
                 grade_one_certificates: HashMap::new(),
                 completed: HashSet::new(),
                 pending_headers: HashMap::new(),

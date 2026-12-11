@@ -2463,3 +2463,71 @@ async fn final_output_waits_for_unavailable_history() {
     assert!(rx_output.try_recv().is_err());
     assert_eq!(state.forced_history_waiters.len(), 2);
 }
+
+#[tokio::test]
+async fn lazy_aba_skips_fast_path_broadcast_until_peer_wakes_instance() {
+    let committee = mock_committee();
+    let authors: Vec<_> = committee.authorities.keys().copied().collect();
+    let (tx_primary, _rx_primary) = channel(100);
+    let (tx_output, _rx_output) = channel(100);
+    let mut consensus = Consensus {
+        name: authors[0],
+        committee: committee.clone(),
+        gc_depth: 50,
+        rx_primary: channel(1).1,
+        tx_primary,
+        tx_output: OutputSender::Individual(tx_output),
+        genesis: Certificate::genesis(&committee),
+    };
+    let mut state = State::new(Certificate::genesis(&committee));
+
+    let (leader_id, leader) =
+        mock_certificate(consensus.ordering_leader_authority(1), 1, BTreeSet::new());
+    state.promote_to_dag(leader);
+
+    let r1_parents: BTreeSet<_> = [leader_id.clone()].iter().cloned().collect();
+    let mut r2_ids = BTreeSet::new();
+    for author in &authors[..3] {
+        let (id, cert) = mock_certificate(*author, 2, r1_parents.clone());
+        state.promote_to_dag(cert);
+        r2_ids.insert(id);
+    }
+
+    // Rule 1 commits round 1 lazily without starting ABA or broadcasting BVal(1).
+    consensus.evaluate_commit_rule_one(2, &mut state, false).await;
+    assert!(state.committed_leaders.contains(&1));
+    assert!(state.direct_commit_ready.contains(&1));
+    assert!(state.lock_witnesses.contains_key(&1));
+    assert!(!state.aba_instances.contains_key(&1));
+    assert!(!state.aba_inputs.contains(&1));
+    assert!(state.aba_outbox.is_empty());
+
+    // Round-3 acceptance and round-4 deadline still keep ABA_1 inactive on the fast path.
+    for author in &authors[..3] {
+        let (_, cert) = mock_certificate(*author, 3, r2_ids.clone());
+        state.promote_to_dag(cert);
+    }
+    consensus.process_dirty_aba_instances(&mut state).await;
+    consensus.input_zero_at_round_end(4, &mut state).await;
+    assert!(!state.aba_instances.contains_key(&1));
+    assert!(state.aba_outbox.is_empty());
+
+    // A lagging peer initiating ABA_1 reactively wakes it and supplies Locked BVal(1).
+    let peer_zero = AbaMessage {
+        instance: 1,
+        round: 0,
+        kind: AbaMessageKind::BVal(BinaryValue::Zero),
+    };
+    consensus
+        .process_aba_message(authors[1], peer_zero, &mut state)
+        .await;
+    assert!(state.aba_instances.contains_key(&1));
+    assert!(state.aba_inputs.contains(&1));
+    assert!(state.aba_outbox.iter().any(|message| {
+        message.instance == 1
+            && matches!(
+                message.kind,
+                AbaMessageKind::Locked(AbaPhase::BVal, ref witness) if witness.leader == leader_id
+            )
+    }));
+}
