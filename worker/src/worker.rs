@@ -79,7 +79,7 @@ impl Worker {
         // Spawn all worker tasks.
         let (tx_primary, rx_primary) = channel(CHANNEL_CAPACITY);
         let (tx_batch_silent, rx_batch_silent) = watch::channel((Round::default(), false));
-        worker.handle_primary_messages(tx_primary.clone(), tx_batch_silent);
+        worker.handle_primary_messages(tx_batch_silent);
         worker.handle_clients_transactions(tx_primary.clone(), rx_batch_silent);
         worker.handle_workers_messages(tx_primary);
 
@@ -107,11 +107,7 @@ impl Worker {
     }
 
     /// Spawn all tasks responsible to handle messages from our primary.
-    fn handle_primary_messages(
-        &self,
-        tx_primary: Sender<SerializedBatchDigestMessage>,
-        tx_batch_silent: watch::Sender<(Round, bool)>,
-    ) {
+    fn handle_primary_messages(&self, tx_batch_silent: watch::Sender<(Round, bool)>) {
         let (tx_synchronizer, rx_synchronizer) = channel(CHANNEL_CAPACITY);
 
         // Receive incoming messages from our primary.
@@ -141,7 +137,6 @@ impl Worker {
             self.parameters.sync_retry_delay,
             self.parameters.sync_retry_nodes,
             /* rx_message */ rx_synchronizer,
-            /* tx_primary */ tx_primary,
         );
 
         info!(
@@ -281,45 +276,6 @@ impl MessageHandler for TxReceiverHandler {
     }
 }
 
-/// Validate a bincode-encoded `WorkerMessage::Batch(Vec<Vec<u8>>)` frame without
-/// allocating intermediate transaction vectors.
-fn validate_batch_frame(bytes: &[u8]) -> bool {
-    use std::convert::TryFrom;
-
-    if bytes.len() < 12 || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0 {
-        return false;
-    }
-    let count = u64::from_le_bytes([
-        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-    ]);
-    let mut offset = 12usize;
-    for _ in 0..count {
-        let end_len = match offset.checked_add(8) {
-            Some(end) if end <= bytes.len() => end,
-            _ => return false,
-        };
-        let tx_len_u64 = u64::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]);
-        let tx_len = match usize::try_from(tx_len_u64) {
-            Ok(len) => len,
-            Err(_) => return false,
-        };
-        offset = match end_len.checked_add(tx_len) {
-            Some(end) if end <= bytes.len() => end,
-            _ => return false,
-        };
-    }
-    offset == bytes.len()
-}
-
 /// Defines how the network receiver handles incoming workers messages.
 #[derive(Clone)]
 struct WorkerReceiverHandler {
@@ -333,23 +289,7 @@ impl MessageHandler for WorkerReceiverHandler {
         // Reply with an ACK.
         let _ = writer.send(Bytes::from("Ack")).await;
 
-        // Classify by bincode enum variant tag (0 = Batch, 1 = BatchRequest) so
-        // 500 KB batches avoid per-transaction slice allocations on the receive path.
-        if serialized.len() >= 4
-            && u32::from_le_bytes([serialized[0], serialized[1], serialized[2], serialized[3]]) == 0
-        {
-            if validate_batch_frame(&serialized) {
-                self.tx_processor
-                    .send(serialized.to_vec())
-                    .await
-                    .expect("Failed to send batch");
-            } else {
-                warn!("Serialization error: malformed or truncated batch frame");
-            }
-            return Ok(());
-        }
-
-        // Deserialize and parse non-batch worker control messages.
+        // Deserialize and parse the message.
         match bincode::deserialize(&serialized) {
             Ok(ReceivedWorkerMessage::Batch(..)) => self
                 .tx_processor
