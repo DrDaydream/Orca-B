@@ -3,7 +3,10 @@ use config::{Committee, Stake};
 use crypto::Hash as _;
 use crypto::{Digest, PublicKey};
 use log::{debug, info, log_enabled, warn};
-use primary::{Certificate, ConsensusCommand, ConsensusMessage, Header, Round};
+use primary::{
+    elect_coin_leader, Certificate, CoinShare, ConsensusCommand, ConsensusMessage, Header, Round,
+    ORCA_COIN_DOMAIN,
+};
 use std::cmp::max;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,6 +97,12 @@ struct State {
     aba_support: HashMap<(Round, Digest), AbaSupport>,
     /// The authority designated as leader for every round.
     leaders: HashMap<Round, PublicKey>,
+    /// Piggybacked 1-round coin shares indexed by target leader round.
+    coin_shares: HashMap<Round, HashMap<PublicKey, CoinShare>>,
+    /// Leaders revealed once >= 2f+1 valid coin shares for `round` arrived from round `round + 1`.
+    revealed_coin_leaders: HashMap<Round, PublicKey>,
+    /// Whether leaders require 2f+1 piggybacked 1-round coin shares (always true in production).
+    use_coin_leader: bool,
     /// Cached per-round result of the dynamic adversary selection.
     adversarial_leaders: HashMap<Round, bool>,
     deferred_rule_one: HashMap<Round, bool>,
@@ -202,6 +211,9 @@ impl State {
             promotion_queue: VecDeque::new(),
             aba_support: HashMap::new(),
             leaders: HashMap::new(),
+            coin_shares: HashMap::new(),
+            revealed_coin_leaders: HashMap::new(),
+            use_coin_leader: cfg!(not(test)),
             adversarial_leaders: HashMap::new(),
             deferred_rule_one: HashMap::new(),
             committed_leaders: [0].iter().cloned().collect(),
@@ -231,6 +243,36 @@ impl State {
             #[cfg(feature = "benchmark")]
             rule_order_ready_at: HashMap::new(),
         }
+    }
+
+    fn record_coin_share(&mut self, header: &Header, committee: &Committee) -> Option<Round> {
+        if header.round < 2 {
+            return None;
+        }
+        let target = header.round - 1;
+        if self.revealed_coin_leaders.contains_key(&target) {
+            return None;
+        }
+        let share = header.coin_share.as_ref()?;
+        if !share.verify_for_header(ORCA_COIN_DOMAIN, target, &header.author) {
+            return None;
+        }
+        let entries = self.coin_shares.entry(target).or_default();
+        if entries.insert(header.author, share.clone()).is_some() {
+            return None;
+        }
+        let stake: Stake = entries.keys().map(|author| committee.stake(author)).sum();
+        if stake >= committee.quorum_threshold() {
+            let leader = elect_coin_leader(ORCA_COIN_DOMAIN, target, committee);
+            self.revealed_coin_leaders.insert(target, leader);
+            self.leaders.insert(target, leader);
+            debug!(
+                "Coin leader revealed for round {} after {} stake: {}",
+                target, stake, leader
+            );
+            return Some(target);
+        }
+        None
     }
 
     fn mark_aba_support_dirty(&mut self, digest: Digest, support_round: Round) {
@@ -679,6 +721,14 @@ impl State {
         });
         self.buffered_aba
             .retain(|round, _| *round >= gc_round || active_aba.contains(round));
+        self.coin_shares
+            .retain(|round, _| *round >= gc_round || active_aba.contains(round));
+        self.revealed_coin_leaders.retain(|round, _| {
+            *round >= gc_round || active_aba.contains(round) || missing_leaders.contains_key(round)
+        });
+        self.leaders.retain(|round, _| {
+            *round >= gc_round || active_aba.contains(round) || missing_leaders.contains_key(round)
+        });
         self.dirty_aba_instances
             .retain(|round| *round >= gc_round || active_aba.contains(round));
         self.pending_aba_evidence.retain(|round, digests| {
@@ -744,7 +794,10 @@ impl Consensus {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
         let authorities: Vec<_> = self.committee.authorities.keys().cloned().collect();
-        let leader = self.ordering_leader_authority(round);
+        let leader = match self.revealed_leader_authority(round, state) {
+            Some(leader) => leader,
+            None => return false,
+        };
         let selected =
             primary::adversary::selected(&leader, &authorities, round, faults, seed, None);
         state.adversarial_leaders.insert(round, selected);
@@ -763,7 +816,10 @@ impl Consensus {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        let leader = self.ordering_leader_authority(round);
+        let leader = match self.revealed_leader_authority(round, state) {
+            Some(leader) => leader,
+            None => return false,
+        };
         let deferred = faults > 0 && primary::adversary::defer_to_rule_two(&leader, round, seed);
         state.deferred_rule_one.insert(round, deferred);
         deferred
@@ -806,6 +862,30 @@ impl Consensus {
             }
             .run()
             .await;
+        });
+    }
+
+    #[cfg(test)]
+    pub fn spawn_with_coin_leader(
+        name: PublicKey,
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<ConsensusMessage>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Certificate>,
+    ) {
+        tokio::spawn(async move {
+            let mut consensus = Self {
+                name,
+                committee: committee.clone(),
+                gc_depth,
+                rx_primary,
+                tx_primary,
+                tx_output: OutputSender::Individual(tx_output),
+                genesis: Certificate::genesis(&committee),
+            };
+            let (_closed, receiver) = mpsc::channel(1);
+            consensus.run_inputs_with_coin(receiver, false, None, true).await;
         });
     }
 
@@ -899,14 +979,26 @@ impl Consensus {
 
     async fn run_inputs(
         &mut self,
+        leaders: Receiver<Header>,
+        enabled: bool,
+        grades: Option<grade_pipeline::GradeInputs>,
+    ) {
+        self.run_inputs_with_coin(leaders, enabled, grades, cfg!(not(test)))
+            .await;
+    }
+
+    async fn run_inputs_with_coin(
+        &mut self,
         mut leaders: Receiver<Header>,
         enabled: bool,
         mut grades: Option<grade_pipeline::GradeInputs>,
+        use_coin_leader: bool,
     ) {
         #[cfg(feature = "benchmark")]
         info!("Benchmark ABA lifecycle version 1");
         // The consensus state (everything else is immutable).
         let mut state = State::new(self.genesis.clone());
+        state.use_coin_leader = use_coin_leader;
         let mut mirror_open = enabled;
         if enabled {
             state.leader_prefix = Some(LeaderPrefix::default());
@@ -1044,77 +1136,104 @@ impl Consensus {
                 self.flush_aba_outbox(&mut state).await;
                 continue;
             }
-            let (observed_round, observed_origin, first_observation, promoted, history_owners) =
-                match message {
-                    ConsensusMessage::RoundAdvanced(_) | ConsensusMessage::ProposerJump { .. } => {
-                        unreachable!()
+            let (
+                observed_round,
+                observed_origin,
+                first_observation,
+                promoted,
+                history_owners,
+                newly_revealed,
+            ) = match message {
+                ConsensusMessage::RoundAdvanced(_) | ConsensusMessage::ProposerJump { .. } => {
+                    unreachable!()
+                }
+                ConsensusMessage::Recovered(..) => unreachable!(),
+                ConsensusMessage::Observed(header, targets) => {
+                    if !targets.is_empty() {
+                        state.record_virtual_leader_targets(header.block_digest(), targets);
                     }
-                    ConsensusMessage::Recovered(..) => unreachable!(),
-                    ConsensusMessage::Observed(header, targets) => {
-                        if !targets.is_empty() {
-                            state.record_virtual_leader_targets(header.block_digest(), targets);
-                        }
-                        let round = header.round;
-                        let certificate = Certificate {
-                            header,
-                            votes: Vec::new(),
-                        };
-                        let origin = certificate.origin();
-                        let first = !state.observed.contains_key(&certificate.digest());
-                        let owners = state.observe(certificate);
-                        (round, origin, first, state.promote_ready(), owners)
-                    }
-                    ConsensusMessage::GradeOne(certificate) => {
-                        debug!("Grade 1 delivered {:?}", certificate);
-                        let round = certificate.round();
-                        let origin = certificate.origin();
-                        let first = !state.observed.contains_key(&certificate.digest());
-                        #[cfg(feature = "benchmark")]
-                        let grade_digest = certificate.digest();
-                        let owners = state.insert_grade_one(certificate);
-                        #[cfg(feature = "benchmark")]
-                        self.log_grade_applied(1, round, &grade_digest, origin, _grade_before);
-                        (round, origin, first, state.promote_ready(), owners)
-                    }
-                    ConsensusMessage::GradeTwo(certificate) => {
-                        debug!("Grade 2 delivered {:?}", certificate);
-                        let round = certificate.round();
-                        let first = !state.observed.contains_key(&certificate.digest());
-                        let owners = state.observe(certificate.clone());
-                        state.mark_grade_two(certificate.digest());
-                        #[cfg(feature = "benchmark")]
-                        self.log_grade_applied(
-                            2,
-                            round,
-                            &certificate.digest(),
-                            certificate.origin(),
-                            _grade_before,
-                        );
-                        (
-                            round,
-                            certificate.origin(),
-                            first,
-                            state.promote_ready(),
-                            owners,
-                        )
-                    }
-                    ConsensusMessage::Aba(sender, bytes) => {
+                    let newly_revealed = state.record_coin_share(&header, &self.committee);
+                    let round = header.round;
+                    let certificate = Certificate {
+                        header,
+                        votes: Vec::new(),
+                    };
+                    let origin = certificate.origin();
+                    let first = !state.observed.contains_key(&certificate.digest());
+                    let owners = state.observe(certificate);
+                    (
+                        round,
+                        origin,
+                        first,
+                        state.promote_ready(),
+                        owners,
+                        newly_revealed,
+                    )
+                }
+                ConsensusMessage::GradeOne(certificate) => {
+                    debug!("Grade 1 delivered {:?}", certificate);
+                    let newly_revealed =
+                        state.record_coin_share(&certificate.header, &self.committee);
+                    let round = certificate.round();
+                    let origin = certificate.origin();
+                    let first = !state.observed.contains_key(&certificate.digest());
+                    #[cfg(feature = "benchmark")]
+                    let grade_digest = certificate.digest();
+                    let owners = state.insert_grade_one(certificate);
+                    #[cfg(feature = "benchmark")]
+                    self.log_grade_applied(1, round, &grade_digest, origin, _grade_before, &state);
+                    (
+                        round,
+                        origin,
+                        first,
+                        state.promote_ready(),
+                        owners,
+                        newly_revealed,
+                    )
+                }
+                ConsensusMessage::GradeTwo(certificate) => {
+                    debug!("Grade 2 delivered {:?}", certificate);
+                    let newly_revealed =
+                        state.record_coin_share(&certificate.header, &self.committee);
+                    let round = certificate.round();
+                    let first = !state.observed.contains_key(&certificate.digest());
+                    let owners = state.observe(certificate.clone());
+                    state.mark_grade_two(certificate.digest());
+                    #[cfg(feature = "benchmark")]
+                    self.log_grade_applied(
+                        2,
+                        round,
+                        &certificate.digest(),
+                        certificate.origin(),
+                        _grade_before,
+                        &state,
+                    );
+                    (
+                        round,
+                        certificate.origin(),
+                        first,
+                        state.promote_ready(),
+                        owners,
+                        newly_revealed,
+                    )
+                }
+                ConsensusMessage::Aba(sender, bytes) => {
+                    self.process_aba_payload(sender, &bytes, &mut state).await;
+                    self.replay_lock_messages(&mut state).await;
+                    self.process_dirty_aba_instances(&mut state).await;
+                    self.flush_aba_outbox(&mut state).await;
+                    continue;
+                }
+                ConsensusMessage::AbaBatch(sender, batch) => {
+                    for bytes in batch {
                         self.process_aba_payload(sender, &bytes, &mut state).await;
-                        self.replay_lock_messages(&mut state).await;
-                        self.process_dirty_aba_instances(&mut state).await;
-                        self.flush_aba_outbox(&mut state).await;
-                        continue;
                     }
-                    ConsensusMessage::AbaBatch(sender, batch) => {
-                        for bytes in batch {
-                            self.process_aba_payload(sender, &bytes, &mut state).await;
-                        }
-                        self.replay_lock_messages(&mut state).await;
-                        self.process_dirty_aba_instances(&mut state).await;
-                        self.flush_aba_outbox(&mut state).await;
-                        continue;
-                    }
-                };
+                    self.replay_lock_messages(&mut state).await;
+                    self.process_dirty_aba_instances(&mut state).await;
+                    self.flush_aba_outbox(&mut state).await;
+                    continue;
+                }
+            };
 
             // Flush newly accepted blocks to Core immediately so the proposer can
             // advance rounds in parallel with commit ordering and GC below.
@@ -1132,11 +1251,12 @@ impl Consensus {
                 }
             }
 
-            // Designation happens as soon as the round is observed, even if
-            // none of its grade-1 blocks is ready to enter Dag yet.
-            let designated = self.leader_authority(observed_round);
-            if state.leaders.insert(observed_round, designated).is_none() {
-                debug!("Round {} designated leader {}", observed_round, designated);
+            // Legacy deterministic designation only when coin leader is disabled (unit tests).
+            if !state.use_coin_leader {
+                let designated = self.leader_authority(observed_round);
+                if state.leaders.insert(observed_round, designated).is_none() {
+                    debug!("Round {} designated leader {}", observed_round, designated);
+                }
             }
             // Incremental hot path: a block in support round r can affect only
             // the leaders at r-1 (rule 1) and r-2 (rule 2 / ABA input). Also
@@ -1144,11 +1264,27 @@ impl Consensus {
             // promotion can cross a Dag-only threshold.
             let mut affected_rounds: BTreeSet<_> =
                 promoted.iter().map(Certificate::round).collect();
+            if let Some(target_round) = newly_revealed {
+                if let Some(leader_block) = self.observed_leader(target_round, &state) {
+                    if state.leader_prefix.is_some() {
+                        self.register_prefix_header(
+                            leader_block.header,
+                            Source::Unmirrored,
+                            &mut state,
+                        );
+                    }
+                }
+                state.dirty_aba_instances.insert(target_round);
+                affected_rounds.extend(
+                    (target_round + 1..=target_round + 2)
+                        .filter(|round| state.observed_by_round.contains_key(round)),
+                );
+            }
             // GoodObserved also crosses its threshold when an already observed
             // leader enters the DAG after its round-(r+1) votes arrived.
             affected_rounds.extend(promoted.iter().filter_map(|block| {
                 let round = block.round();
-                (block.origin() == self.ordering_leader_authority(round)
+                (Some(block.origin()) == self.revealed_leader_authority(round, &state)
                     && state.observed_by_round.contains_key(&(round + 1)))
                 .then_some(round + 1)
             }));
@@ -1160,7 +1296,7 @@ impl Consensus {
                 if state.strong_children.contains_key(digest) {
                     affected_rounds.insert(observed_round + 1);
                 }
-                if observed_origin == self.ordering_leader_authority(observed_round) {
+                if Some(observed_origin) == self.revealed_leader_authority(observed_round, &state) {
                     state.dirty_aba_instances.insert(observed_round);
                     affected_rounds.extend(
                         (observed_round + 1..=observed_round + 2)
@@ -1200,6 +1336,7 @@ impl Consensus {
     }
 
     async fn process_recovered_header(&mut self, header: Header, state: &mut State) {
+        let newly_revealed = state.record_coin_share(&header, &self.committee);
         let certificate = Certificate {
             header,
             votes: Vec::new(),
@@ -1213,6 +1350,19 @@ impl Consensus {
             }
         }
         state.promote_ready();
+        if let Some(target_round) = newly_revealed {
+            if let Some(leader_block) = self.observed_leader(target_round, state) {
+                if state.leader_prefix.is_some() {
+                    self.register_prefix_header(leader_block.header, Source::Recovered, state);
+                }
+            }
+            let one_active = state.aba_instances.contains_key(&target_round)
+                || state.buffered_aba.contains_key(&target_round);
+            self.evaluate_commit_rule_one(target_round + 1, state, one_active)
+                .await;
+            self.evaluate_commit_rule_two(target_round + 2, state, one_active)
+                .await;
+        }
         self.resolve_requested_leaders(state).await;
         if !state.ready_pending.is_empty() {
             self.drain_ready_leaders(state).await;
@@ -1239,10 +1389,12 @@ impl Consensus {
         digest: &Digest,
         origin: PublicKey,
         stamp: Option<(primary::GradeWatermark, u64)>,
+        state: &State,
     ) {
         if let Some((before, required_one)) = stamp {
+            let is_leader = Some(origin) == self.revealed_leader_authority(round, state);
             info!("Benchmark grade applied grade {} round {} block {:?} leader {} ordinary_before {} one_before {} two_before {} required_one {}",
-                grade, round, digest, origin == self.ordering_leader_authority(round), before.ordinary, before.one, before.two, required_one);
+                grade, round, digest, is_leader, before.ordinary, before.one, before.two, required_one);
         }
     }
 
@@ -1546,8 +1698,11 @@ impl Consensus {
         }
     }
 
-    async fn send_leader_request(&mut self, round: Round) {
-        let authority = self.ordering_leader_authority(round);
+    async fn send_leader_request(&mut self, round: Round, state: &State) {
+        let authority = match self.revealed_leader_authority(round, state) {
+            Some(authority) => authority,
+            None => return,
+        };
         self.tx_primary
             .send(ConsensusCommand::LeaderRequest(round, authority))
             .await
@@ -1559,7 +1714,7 @@ impl Consensus {
             state.missing_leader_requests.remove(&round);
             return;
         }
-        self.send_leader_request(round).await;
+        self.send_leader_request(round, state).await;
         state
             .missing_leader_requests
             .insert(round, Instant::now() + LEADER_RETRY_DELAY);
@@ -1597,7 +1752,7 @@ impl Consensus {
                     .await
                     .expect("Failed to fetch ABA leader");
             } else {
-                self.send_leader_request(round).await;
+                self.send_leader_request(round, state).await;
             }
             state
                 .missing_leader_requests
@@ -1756,6 +1911,9 @@ impl Consensus {
                 .map(|name| self.committee.stake(name))
                 .sum();
             if support_stake < self.committee.quorum_threshold() {
+                break;
+            }
+            if self.revealed_leader_authority(leader_round, state).is_none() {
                 break;
             }
             let aba_requested = state.aba_instances.contains_key(&leader_round)
@@ -2031,7 +2189,7 @@ impl Consensus {
     }
 
     fn observed_leader(&self, round: Round, state: &State) -> Option<Certificate> {
-        let authority = self.ordering_leader_authority(round);
+        let authority = self.revealed_leader_authority(round, state)?;
         state
             .dag
             .get(&round)
@@ -2103,7 +2261,9 @@ impl Consensus {
         {
             let ready_at = state.rule_ready_at_ms[&round];
             for certificate in &ordered {
-                if certificate.origin() != self.ordering_leader_authority(certificate.round()) {
+                if Some(certificate.origin())
+                    != self.revealed_leader_authority(certificate.round(), state)
+                {
                     let digest = certificate.header.digest();
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         state.rule_order_ready_at.entry(digest)
@@ -2220,7 +2380,8 @@ impl Consensus {
                     "Header committed round {} digest {:?} leader {}",
                     certificate.round(),
                     certificate.header.digest(),
-                    certificate.origin() == self.ordering_leader_authority(certificate.round())
+                    Some(certificate.origin())
+                        == self.revealed_leader_authority(certificate.round(), state)
                 );
                 #[cfg(feature = "benchmark")]
                 for digest in certificate.header.payload.keys() {
@@ -2266,6 +2427,14 @@ impl Consensus {
         // Protocol metadata is collected only after the ordered waiting queue
         // has drained, so no pending leader loses the state it depends on.
         state.gc_protocol_state(self.gc_depth);
+    }
+
+    fn revealed_leader_authority(&self, round: Round, state: &State) -> Option<PublicKey> {
+        if state.use_coin_leader {
+            state.revealed_coin_leaders.get(&round).copied()
+        } else {
+            Some(self.ordering_leader_authority(round))
+        }
     }
 
     fn ordering_leader_authority(&self, _round: Round) -> PublicKey {

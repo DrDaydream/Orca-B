@@ -225,7 +225,7 @@ impl Consensus {
     pub(super) fn register_prefix_header(&self, header: Header, source: Source, state: &mut State) {
         let round = header.round;
         if round <= state.admission.finalized_prefix
-            || header.author != self.ordering_leader_authority(round)
+            || Some(header.author) != self.revealed_leader_authority(round, state)
         {
             return;
         }
@@ -251,7 +251,7 @@ impl Consensus {
         };
         let round = header.round;
         if round <= state.admission.finalized_prefix
-            || header.author != self.ordering_leader_authority(round)
+            || Some(header.author) != self.revealed_leader_authority(round, state)
         {
             return;
         }

@@ -193,6 +193,13 @@ async fn runtime_review_two_local_rounds_progress_while_peer_enqueue_is_saturate
     let tx_stored = CoreHeaderSender::new(tx_stored, None);
     let mut next = p.clone();
     next.header.round += 1;
+    next.header.coin_share = (next.header.round >= 2).then(|| {
+        crate::messages::CoinShare::new(
+            crate::messages::ORCA_COIN_DOMAIN,
+            next.header.round - 1,
+            &next.header.author,
+        )
+    });
     next.header.id = next.header.digest();
     next.header.signature = Signature::new(&next.header.id, &keys().pop().unwrap().1);
     let first_header = p.header.clone();
@@ -524,6 +531,13 @@ async fn remote_processor_delivers_known_proposals_once_and_rejects_invalid_firs
     invalid.header.signature = Signature::default();
     let mut next = p.clone();
     next.header.round += 1;
+    next.header.coin_share = (next.header.round >= 2).then(|| {
+        crate::messages::CoinShare::new(
+            crate::messages::ORCA_COIN_DOMAIN,
+            next.header.round - 1,
+            &next.header.author,
+        )
+    });
     next.header.id = next.header.digest();
     next.header.signature = Signature::new(&next.header.id, &keys().pop().unwrap().1);
     for proposal in [invalid.clone(), p.clone(), p.clone(), invalid, next.clone()] {
@@ -561,6 +575,13 @@ async fn independent_remote_headers_pass_a_blocked_receipt_in_same_and_later_rou
         let mut h = crate::common::header();
         h.author = keys[author].0;
         h.round = round;
+        h.coin_share = (round >= 2).then(|| {
+            crate::messages::CoinShare::new(
+                crate::messages::ORCA_COIN_DOMAIN,
+                round - 1,
+                &h.author,
+            )
+        });
         h.payload.insert(batch_digest(&[tag]), 0);
         h.id = h.digest();
         h.signature = Signature::new(&h.id, &keys[author].1);
@@ -710,6 +731,13 @@ async fn remote_duplicate_cache_eviction_and_restart_do_not_prevent_recovery() {
         for round in rounds {
             let mut expected = p.clone();
             expected.header.round = round;
+            expected.header.coin_share = (round >= 2).then(|| {
+                crate::messages::CoinShare::new(
+                    crate::messages::ORCA_COIN_DOMAIN,
+                    round - 1,
+                    &expected.header.author,
+                )
+            });
             expected.header.id = expected.header.digest();
             expected.header.signature =
                 Signature::new(&expected.header.id, &keys().pop().unwrap().1);

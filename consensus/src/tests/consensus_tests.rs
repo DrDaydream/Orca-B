@@ -2531,3 +2531,74 @@ async fn lazy_aba_skips_fast_path_broadcast_until_peer_wakes_instance() {
             )
     }));
 }
+
+#[tokio::test]
+async fn coin_leader_requires_quorum_of_next_round_shares_before_rule_one_commit() {
+    let committee = mock_committee();
+    let mut authors: Vec<_> = committee.authorities.keys().copied().collect();
+    authors.sort();
+    let genesis: BTreeSet<_> = Certificate::genesis(&committee)
+        .iter()
+        .map(Certificate::digest)
+        .collect();
+
+    let expected_leader = elect_coin_leader(ORCA_COIN_DOMAIN, 1, &committee);
+
+    let (tx_primary, rx_primary) = channel(32);
+    let (tx_cmd, mut rx_cmd) = channel(32);
+    let (tx_output, mut rx_output) = channel(32);
+    Consensus::spawn_with_coin_leader(
+        authors[0],
+        committee.clone(),
+        50,
+        rx_primary,
+        tx_cmd,
+        tx_output,
+    );
+    tokio::spawn(async move { while rx_cmd.recv().await.is_some() {} });
+
+    // Deliver all 4 round-1 certificates (grade 2 so they enter Dag immediately).
+    let mut r1_ids = BTreeSet::new();
+    for &author in &authors {
+        let (digest, cert) = mock_certificate(author, 1, genesis.clone());
+        r1_ids.insert(digest);
+        tx_primary
+            .send(ConsensusMessage::GradeTwo(cert))
+            .await
+            .unwrap();
+    }
+
+    // Deliver only 2 (< 2f+1 = 3) round-2 certificates carrying valid coin shares for round 1.
+    // Even though f+1=2 Dag votes would normally trigger Rule 1, the coin leader is NOT revealed yet.
+    for &author in &authors[..2] {
+        let mut cert = mock_certificate(author, 2, r1_ids.clone()).1;
+        cert.header.coin_share = Some(CoinShare::new(ORCA_COIN_DOMAIN, 1, &author));
+        tx_primary
+            .send(ConsensusMessage::GradeTwo(cert))
+            .await
+            .unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), rx_output.recv())
+            .await
+            .is_err(),
+        "Round-1 coin leader must not commit before 2f+1 round-2 coin shares arrive"
+    );
+
+    // Deliver the 3rd (2f+1) round-2 certificate with a valid coin share for round 1.
+    // This reveals `expected_leader` and immediately triggers the Rule 1 commit!
+    let third = authors[2];
+    let mut cert = mock_certificate(third, 2, r1_ids).1;
+    cert.header.coin_share = Some(CoinShare::new(ORCA_COIN_DOMAIN, 1, &third));
+    tx_primary
+        .send(ConsensusMessage::GradeTwo(cert))
+        .await
+        .unwrap();
+
+    let committed = tokio::time::timeout(Duration::from_secs(2), rx_output.recv())
+        .await
+        .expect("Round-1 coin leader did not commit after 2f+1 shares arrived")
+        .unwrap();
+    assert_eq!(committed.round(), 1);
+    assert_eq!(committed.origin(), expected_leader);
+}

@@ -127,6 +127,13 @@ fn serialized_proposals_and_saved_votes_use_sender_identity_and_same_policy() {
     } else {
         index as u64
     };
+    p.header.coin_share = (p.header.round >= 2).then(|| {
+        crate::messages::CoinShare::new(
+            crate::messages::ORCA_COIN_DOMAIN,
+            p.header.round - 1,
+            &p.header.author,
+        )
+    });
     p.header.id = p.header.digest();
     let secret = crate::common::keys()
         .into_iter()
@@ -235,6 +242,13 @@ async fn honest_proposal_repair_obeys_network_delay_and_keeps_signature_bytes() 
     } else {
         index as u64
     };
+    proposal.header.coin_share = (proposal.header.round >= 2).then(|| {
+        crate::messages::CoinShare::new(
+            crate::messages::ORCA_COIN_DOMAIN,
+            proposal.header.round - 1,
+            &proposal.header.author,
+        )
+    });
     proposal.header.id = proposal.header.digest();
     let secret = crate::common::keys()
         .into_iter()

@@ -1386,10 +1386,10 @@ impl Core {
                 .await
                 .expect("Failed to notify consensus of round advancement");
         }
-        let leader = self.committee.leader_for_round(round);
-        let leader_alive_missing = !row.contains_key(&leader)
-            && self.observed_round_authors.contains(&(round, leader));
-        self.leader_wait.update(round, leader_alive_missing);
+        // With 1-round piggybacked coin leader election, round `round`'s leader is
+        // revealed only after 2f+1 round-(round+1) headers arrive, so never hold
+        // proposals waiting for a pre-known leader.
+        self.leader_wait.update(round, false);
         self.tx_proposer
             .send((parents, weak_edges, virtual_edges, round))
             .await

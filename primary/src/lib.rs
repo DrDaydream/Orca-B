@@ -26,8 +26,8 @@ mod common;
 
 pub use crate::grade_ingress::{GradeEnvelope, GradeWatermark};
 pub use crate::messages::{
-    AbaMessage, AbaMessageKind, AbaPhase, BinaryValue, Certificate, ConsensusCommand,
-    ConsensusMessage, ConsensusNetworkMessage, GrbcPhase, GrbcVote, GrbcVoteBatch, Header,
-    LockRule, LockWitness, Proposal,
+    elect_coin_leader, AbaMessage, AbaMessageKind, AbaPhase, BinaryValue, Certificate, CoinShare,
+    ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcPhase, GrbcVote,
+    GrbcVoteBatch, Header, LockRule, LockWitness, Proposal, COIN_SHARE_LEN, ORCA_COIN_DOMAIN,
 };
 pub use crate::primary::{Primary, PrimaryWorkerMessage, Round, WorkerPrimaryMessage};

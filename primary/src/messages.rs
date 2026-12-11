@@ -143,6 +143,63 @@ impl Hash for ConsensusNetworkMessage {
     }
 }
 
+/// Domain separator for Orca-B's 1-round piggybacked threshold coin leader.
+pub const ORCA_COIN_DOMAIN: &[u8] = b"orca-coin-leader-v1";
+/// Placeholder threshold coin share length in bytes (models a compressed BLS12-381 G1 share).
+pub const COIN_SHARE_LEN: usize = 48;
+
+/// Simulated threshold coin share piggybacked on headers to elect a round leader
+/// once a 2f+1 quorum of distinct shares for `target_round` has been collected.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct CoinShare {
+    pub target_round: Round,
+    pub share: Vec<u8>,
+}
+
+impl CoinShare {
+    pub fn new(domain: &[u8], target_round: Round, author: &PublicKey) -> Self {
+        let mut hasher = Sha512::new();
+        hasher.update(b"coin-share-v1");
+        hasher.update(domain);
+        hasher.update(target_round.to_le_bytes());
+        hasher.update(&author.0);
+        let digest = hasher.finalize();
+        Self {
+            target_round,
+            share: digest.as_slice()[..COIN_SHARE_LEN].to_vec(),
+        }
+    }
+
+    pub fn verify_for_header(
+        &self,
+        domain: &[u8],
+        expected_target: Round,
+        author: &PublicKey,
+    ) -> bool {
+        self.target_round == expected_target
+            && self.share.len() == COIN_SHARE_LEN
+            && *self == Self::new(domain, expected_target, author)
+    }
+}
+
+/// Deterministically elect a unique leader for `target_round` once 2f+1 valid
+/// `CoinShare`s for `target_round` have been observed.
+pub fn elect_coin_leader(
+    domain: &[u8],
+    target_round: Round,
+    committee: &Committee,
+) -> PublicKey {
+    let mut keys: Vec<_> = committee.authorities.keys().copied().collect();
+    keys.sort();
+    let mut hasher = Sha512::new();
+    hasher.update(b"coin-leader-v1");
+    hasher.update(domain);
+    hasher.update(target_round.to_le_bytes());
+    let digest = hasher.finalize();
+    let seed = u64::from_le_bytes(digest.as_slice()[..8].try_into().unwrap());
+    keys[(seed as usize) % keys.len()]
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, Eq, PartialEq)]
 pub struct Header {
     pub author: PublicKey,
@@ -153,6 +210,8 @@ pub struct Header {
     pub weak_edges: BTreeSet<Digest>,
     /// References to grade-1 blocks still in VDag when the previous round ended.
     pub virtual_edges: BTreeSet<Digest>,
+    /// 1-round piggybacked threshold coin share for electing round (round - 1)'s leader.
+    pub coin_share: Option<CoinShare>,
     pub id: Digest,
     pub signature: Signature,
 }
@@ -175,6 +234,7 @@ impl Header {
         virtual_edges: BTreeSet<Digest>,
         signature_service: &mut SignatureService,
     ) -> Self {
+        let coin_share = (round >= 2).then(|| CoinShare::new(ORCA_COIN_DOMAIN, round - 1, &author));
         let header = Self {
             author,
             round,
@@ -182,6 +242,7 @@ impl Header {
             parents,
             weak_edges,
             virtual_edges,
+            coin_share,
             id: Digest::default(),
             signature: Signature::default(),
         };
@@ -215,6 +276,19 @@ impl Header {
             committee
                 .worker(&self.author, &worker_id)
                 .map_err(|_| DagError::MalformedHeader(self.id.clone()))?;
+        }
+
+        // Verify piggybacked 1-round coin share for rounds >= 2.
+        if self.round >= 2 {
+            let valid_share = self.coin_share.as_ref().map_or(false, |share| {
+                share.verify_for_header(ORCA_COIN_DOMAIN, self.round - 1, &self.author)
+            });
+            ensure!(valid_share, DagError::MalformedHeader(self.id.clone()));
+        } else {
+            ensure!(
+                self.coin_share.is_none(),
+                DagError::MalformedHeader(self.id.clone())
+            );
         }
         Ok(())
     }
@@ -265,6 +339,12 @@ impl Hash for Header {
         hasher.update((self.virtual_edges.len() as u64).to_le_bytes());
         for x in &self.virtual_edges {
             hasher.update(x);
+        }
+        if let Some(share) = &self.coin_share {
+            hasher.update(b"coin-share");
+            hasher.update(share.target_round.to_le_bytes());
+            hasher.update((share.share.len() as u64).to_le_bytes());
+            hasher.update(&share.share);
         }
         Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
     }

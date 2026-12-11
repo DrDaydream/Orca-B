@@ -206,18 +206,14 @@ impl EdgeMetadata {
             );
         }
         let mut virtual_leader_targets = Vec::new();
-        let virtual_leader =
-            (!header.virtual_edges.is_empty()).then(|| committee.leader_for_round(previous));
         for digest in &header.virtual_edges {
             match entries.position(digest) {
-                Some((round, author)) => {
+                Some((round, _author)) => {
                     ensure!(
                         *round == previous,
                         DagError::MalformedHeader(header.id.clone())
                     );
-                    if Some(*author) == virtual_leader {
-                        virtual_leader_targets.push(digest.clone());
-                    }
+                    virtual_leader_targets.push(digest.clone());
                 }
                 None => {
                     ensure!(previous > 0, DagError::MalformedHeader(header.id.clone()));

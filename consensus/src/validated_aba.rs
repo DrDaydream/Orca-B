@@ -14,6 +14,7 @@ pub(super) enum Evidence {
 pub(super) enum Needed {
     Header,
     Admission,
+    CoinReveal,
 }
 
 impl State {
@@ -154,6 +155,7 @@ impl Consensus {
                 let changed = missing.iter().any(|(id, need)| match need {
                     Needed::Header => state.observed.contains_key(id),
                     Needed::Admission => state.dag_digests.contains(id),
+                    Needed::CoinReveal => self.revealed_leader_authority(key.0, state).is_some(),
                 });
                 let retry_due = missing.keys().any(|id| {
                     state
@@ -209,7 +211,32 @@ impl Consensus {
             return Evidence::Invalid;
         }
         let mut missing = BTreeMap::new();
-        let authority = self.ordering_leader_authority(round);
+        let authority = match self.revealed_leader_authority(round, state) {
+            Some(authority) => authority,
+            None => {
+                // Coin leader for `round` is not revealed yet (fewer than 2f+1 round-(r+1)
+                // shares received locally). Buffer the lock message until the coin reveals.
+                if !state.observed.contains_key(&lock.leader) {
+                    missing.insert(lock.leader.clone(), Needed::Header);
+                }
+                for (digest, middle) in &lock.paths {
+                    if !state.observed.contains_key(digest) {
+                        missing.insert(digest.clone(), Needed::Header);
+                    }
+                    if let Some(mid) = middle {
+                        if !state.observed.contains_key(mid) {
+                            missing.insert(mid.clone(), Needed::Header);
+                        }
+                    }
+                }
+                if missing.is_empty() {
+                    missing.insert(lock.leader.clone(), Needed::CoinReveal);
+                } else {
+                    missing.entry(lock.leader.clone()).or_insert(Needed::CoinReveal);
+                }
+                return Evidence::Missing(missing);
+            }
+        };
         if state
             .admission
             .accepted_slots
@@ -290,7 +317,7 @@ impl Consensus {
         state: &State,
     ) -> Option<LockWitness> {
         let digest = leader.digest();
-        let authority = self.ordering_leader_authority(leader.round());
+        let authority = self.revealed_leader_authority(leader.round(), state)?;
         if leader.origin() != authority
             || state
                 .lock_witnesses

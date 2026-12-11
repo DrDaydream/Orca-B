@@ -688,6 +688,8 @@ async fn complete_payloads_progress_across_rounds_using_local_finish_parents() {
                 round,
                 payload: [(digest.clone(), 0)].iter().cloned().collect(),
                 parents: parents.iter().cloned().collect(),
+                coin_share: (round >= 2)
+                    .then(|| crate::messages::CoinShare::new(crate::messages::ORCA_COIN_DOMAIN, round - 1, &author)),
                 ..Header::default()
             };
             header.id = header.digest();
@@ -777,6 +779,13 @@ async fn complete_payloads_progress_across_rounds_using_local_finish_parents() {
 }
 
 fn resign(proposal: &mut Proposal) {
+    proposal.header.coin_share = (proposal.header.round >= 2).then(|| {
+        crate::messages::CoinShare::new(
+            crate::messages::ORCA_COIN_DOMAIN,
+            proposal.header.round - 1,
+            &proposal.header.author,
+        )
+    });
     proposal.header.id = proposal.header.digest();
     let secret = keys()
         .into_iter()
