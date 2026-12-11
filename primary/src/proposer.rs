@@ -263,15 +263,16 @@ impl Proposer {
     }
 
     fn max_batches_per_header(&self) -> usize {
+        const MAX_HEADER_BURST_MULTIPLIER: usize = 8;
         if self.header_size == 0 {
             return usize::MAX;
         }
-        self.header_size.saturating_add(31) / 32
+        (self.header_size.saturating_add(31) / 32).saturating_mul(MAX_HEADER_BURST_MULTIPLIER)
     }
 
-    fn drain_worker_digests(&mut self) {
+    fn drain_worker_digests(&mut self, drain_to_cap: bool) {
         let cap = self.max_batches_per_header();
-        while self.payload_size < self.header_size && self.digests.len() < cap {
+        while self.digests.len() < cap && (drain_to_cap || self.payload_size < self.header_size) {
             match self.rx_workers.try_recv() {
                 Ok((digest, worker_id)) => {
                     #[cfg(feature = "benchmark")]
@@ -382,9 +383,9 @@ impl Proposer {
                     self.last_weak_edges.clear();
                     self.last_virtual_edges.clear();
                 } else {
-                    // Drain any immediately ready batch digests before sealing so
-                    // batches arriving alongside parent completion don't wait an extra round.
-                    self.drain_worker_digests();
+                    // Drain any immediately ready batch digests up to the burst cap so
+                    // transient stalls clear in one round instead of snowballing E2E delay.
+                    self.drain_worker_digests(true);
                     // Make a new header.
                     self.make_header().await;
                 }
@@ -408,7 +409,7 @@ impl Proposer {
                     info!("Benchmark proposer received batch {:?} worker {}", digest, worker_id);
                     self.payload_size += digest.size();
                     self.digests.push((digest, worker_id));
-                    self.drain_worker_digests();
+                    self.drain_worker_digests(false);
                 }
                 () = &mut leader_timer, if waiting_for_leader => {
                     waiting_for_leader = false;

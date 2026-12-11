@@ -40,15 +40,68 @@ async fn wait_for_quorum() {
 
     // Forward the batch along with the handlers to the `QuorumWaiter`.
     let message = QuorumWaiterMessage {
-        batch: serialized.clone(),
+        batch: Bytes::from(serialized.clone()),
         handlers: names.into_iter().zip(handlers.into_iter()).collect(),
     };
     tx_message.send(message).await.unwrap();
 
     // Wait for the `QuorumWaiter` to gather enough acknowledgements and output the batch.
     let output = rx_batch.recv().await.unwrap();
-    assert_eq!(output, serialized);
+    assert_eq!(output.as_ref(), serialized.as_slice());
 
     // Ensure the other listeners correctly received the batch.
     assert!(try_join_all(listener_handles).await.is_ok());
+}
+
+#[tokio::test]
+async fn pipelined_quorum_waiter_does_not_head_of_line_block() {
+    use tokio::sync::oneshot;
+    use tokio::time::{timeout, Duration};
+
+    let (tx_message, rx_message) = channel(4);
+    let (tx_batch, mut rx_batch) = channel(4);
+    let keys = keys();
+    let committee = committee_with_base_port(7_100);
+    QuorumWaiter::spawn(committee, /* stake */ 1, rx_message, tx_batch);
+
+    // Batch 1 has pending handlers that never ACK yet (simulating a stalled broadcast).
+    let (tx1_a, rx1_a) = oneshot::channel();
+    let (tx1_b, rx1_b) = oneshot::channel();
+    let batch1 = Bytes::from_static(b"slow-batch-1");
+    tx_message
+        .send(QuorumWaiterMessage {
+            batch: batch1.clone(),
+            handlers: vec![(keys[1].0, rx1_a), (keys[2].0, rx1_b)],
+        })
+        .await
+        .unwrap();
+
+    // Batch 2 arrives after Batch 1 but receives 2f ACKs immediately; it must not be blocked by Batch 1.
+    let (tx2_a, rx2_a) = oneshot::channel();
+    let (tx2_b, rx2_b) = oneshot::channel();
+    let batch2 = Bytes::from_static(b"fast-batch-2");
+    tx_message
+        .send(QuorumWaiterMessage {
+            batch: batch2.clone(),
+            handlers: vec![(keys[1].0, rx2_a), (keys[2].0, rx2_b)],
+        })
+        .await
+        .unwrap();
+    tx2_a.send(Bytes::from_static(b"Ack")).unwrap();
+    tx2_b.send(Bytes::from_static(b"Ack")).unwrap();
+
+    let delivered = timeout(Duration::from_secs(1), rx_batch.recv())
+        .await
+        .expect("Batch 2 was head-of-line blocked by Batch 1")
+        .unwrap();
+    assert_eq!(delivered, batch2);
+
+    // Now ACK Batch 1 and verify it also completes cleanly.
+    tx1_a.send(Bytes::from_static(b"Ack")).unwrap();
+    tx1_b.send(Bytes::from_static(b"Ack")).unwrap();
+    let delivered1 = timeout(Duration::from_secs(1), rx_batch.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered1, batch1);
 }

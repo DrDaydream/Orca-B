@@ -608,10 +608,17 @@ impl Core {
     async fn process_consensus_command(&mut self, command: ConsensusCommand) -> DagResult<()> {
         match command {
             ConsensusCommand::FetchBlocks(round, digests) => {
-                for digest in &digests {
-                    self.synchronizer.edges.request_recovery(digest);
+                let mut missing = Vec::with_capacity(digests.len());
+                for digest in digests {
+                    self.synchronizer.edges.request_recovery(&digest);
+                    if !self.awaiting_payload.contains_key(&digest)
+                        && !self.pending_headers.contains_key(&digest)
+                        && !self.echo_parents.is_finished(&digest)
+                    {
+                        missing.push(digest);
+                    }
                 }
-                for chunk in digests.chunks(128) {
+                for chunk in missing.chunks(128) {
                     self.request_proposals(chunk.to_vec(), round, None);
                 }
             }

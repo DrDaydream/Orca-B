@@ -241,10 +241,10 @@ async fn leader_aware_wait_holds_for_observed_leader_and_releases_on_arrival() {
 async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round() {
     let (name, secret) = keys().pop().unwrap();
     let (tx_parents, rx_parents) = channel(8);
-    let (tx_batches, rx_batches) = channel(8);
+    let (tx_batches, rx_batches) = channel(32);
     let (tx_headers, mut rx_headers) = channel(8);
 
-    // header_size = 64 => max 2 batch digests (32 B each) per header.
+    // header_size = 64 => base 2 digests, 8x burst cap = 16 batch digests per header.
     Proposer::spawn(
         name,
         &committee(),
@@ -256,8 +256,8 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
         tx_headers,
     );
 
-    // Queue 5 batches before proposing round 1.
-    for i in 1u8..=5 {
+    // Queue 17 batches before proposing round 1.
+    for i in 1u8..=17 {
         tx_batches.send((Digest([i; 32]), 0)).await.unwrap();
     }
 
@@ -266,11 +266,11 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
         .unwrap()
         .unwrap();
     assert_eq!(h1.round, 1);
-    assert_eq!(h1.payload.len(), 2);
+    assert_eq!(h1.payload.len(), 16);
 
-    // Supply round-1 parents; remaining batches should flow cleanly into rounds 2 and 3.
+    // Supply round-1 parents; the 17th batch carries over cleanly into round 2.
     tx_parents
-        .send((vec![Digest([10; 32])], Vec::new(), Vec::new(), 1))
+        .send((vec![Digest([100; 32])], Vec::new(), Vec::new(), 1))
         .await
         .unwrap();
     let h2 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
@@ -278,16 +278,5 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
         .unwrap()
         .unwrap();
     assert_eq!(h2.round, 2);
-    assert_eq!(h2.payload.len(), 2);
-
-    tx_parents
-        .send((vec![Digest([11; 32])], Vec::new(), Vec::new(), 2))
-        .await
-        .unwrap();
-    let h3 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(h3.round, 3);
-    assert_eq!(h3.payload.len(), 1);
+    assert_eq!(h2.payload.len(), 1);
 }

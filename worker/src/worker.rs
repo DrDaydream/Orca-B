@@ -2,7 +2,10 @@
 use crate::batch_maker::{Batch, BatchMaker, Transaction};
 use crate::helper::Helper;
 use crate::primary_connector::PrimaryConnector;
-use crate::processor::{Processor, SerializedBatchMessage};
+use crate::processor::{
+    HotBatchCache, Processor, SerializedBatchMessage, StoredBatchDedup,
+    DEFAULT_HOT_BATCH_CACHE_CAPACITY,
+};
 use crate::quorum_waiter::QuorumWaiter;
 use crate::synchronizer::Synchronizer;
 use async_trait::async_trait;
@@ -15,6 +18,8 @@ use network::{MessageHandler, Receiver, Writer};
 use primary::PrimaryWorkerMessage;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use store::Store;
 use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::watch;
@@ -25,6 +30,8 @@ pub mod worker_tests;
 
 /// The default channel capacity for each channel of the worker.
 pub const CHANNEL_CAPACITY: usize = 1_000;
+/// Number of parallel remote-batch hashing processors.
+const REMOTE_PROCESSOR_SHARDS: usize = 4;
 
 /// The primary round number.
 // TODO: Move to the primary.
@@ -70,12 +77,19 @@ impl Worker {
             store,
         };
 
-        // Spawn all worker tasks.
+        // Spawn all worker tasks with a shared bounded hot batch cache (~3-5 rounds).
         let (tx_primary, rx_primary) = channel(CHANNEL_CAPACITY);
         let (tx_batch_silent, rx_batch_silent) = watch::channel((Round::default(), false));
-        worker.handle_primary_messages(tx_batch_silent, tx_primary.clone());
-        worker.handle_clients_transactions(tx_primary.clone(), rx_batch_silent);
-        worker.handle_workers_messages(tx_primary);
+        let hot_cache = HotBatchCache::new(DEFAULT_HOT_BATCH_CACHE_CAPACITY);
+        let dedup = StoredBatchDedup::default();
+        worker.handle_primary_messages(tx_batch_silent, tx_primary.clone(), hot_cache.clone());
+        worker.handle_clients_transactions(
+            tx_primary.clone(),
+            rx_batch_silent,
+            dedup.clone(),
+            hot_cache.clone(),
+        );
+        worker.handle_workers_messages(tx_primary, dedup, hot_cache);
 
         // The `PrimaryConnector` allows the worker to send messages to its primary.
         PrimaryConnector::spawn(
@@ -105,6 +119,7 @@ impl Worker {
         &self,
         tx_batch_silent: watch::Sender<(Round, bool)>,
         tx_primary: Sender<SerializedBatchDigestMessage>,
+        hot_cache: HotBatchCache,
     ) {
         let (tx_synchronizer, rx_synchronizer) = channel(CHANNEL_CAPACITY);
 
@@ -126,7 +141,7 @@ impl Worker {
 
         // The `Synchronizer` is responsible to keep the worker in sync with the others. It handles the commands
         // it receives from the primary (which are mainly notifications that we are out of sync).
-        Synchronizer::spawn_with_primary(
+        Synchronizer::spawn_with_primary_and_cache(
             self.name,
             self.id,
             self.committee.clone(),
@@ -136,6 +151,7 @@ impl Worker {
             self.parameters.sync_retry_nodes,
             /* rx_message */ rx_synchronizer,
             tx_primary,
+            hot_cache,
         );
 
         info!(
@@ -149,6 +165,8 @@ impl Worker {
         &self,
         tx_primary: Sender<SerializedBatchDigestMessage>,
         rx_batch_silent: watch::Receiver<(Round, bool)>,
+        dedup: StoredBatchDedup,
+        hot_cache: HotBatchCache,
     ) {
         let (tx_batch_maker, rx_batch_maker) = channel(CHANNEL_CAPACITY);
         let (tx_quorum_waiter, rx_quorum_waiter) = channel(CHANNEL_CAPACITY);
@@ -163,7 +181,11 @@ impl Worker {
         address.set_ip("0.0.0.0".parse().unwrap());
         Receiver::spawn(
             address,
-            /* handler */ TxReceiverHandler { tx_batch_maker },
+            /* handler */
+            TxReceiverHandler {
+                tx_batch_maker,
+                yield_counter: Arc::new(AtomicUsize::new(0)),
+            },
         );
 
         // The transactions are sent to the `BatchMaker` that assembles them into batches. It then broadcasts
@@ -194,12 +216,14 @@ impl Worker {
 
         // The `Processor` hashes and stores the batch. It then forwards the batch's digest to the `PrimaryConnector`
         // that will send it to our primary machine.
-        Processor::spawn(
+        Processor::spawn_with_caches(
             self.id,
             self.store.clone(),
             /* rx_batch */ rx_processor,
             /* tx_digest */ tx_primary,
             /* own_batch */ true,
+            dedup,
+            Some(hot_cache),
         );
 
         info!(
@@ -209,9 +233,28 @@ impl Worker {
     }
 
     /// Spawn all tasks responsible to handle messages from other workers.
-    fn handle_workers_messages(&self, tx_primary: Sender<SerializedBatchDigestMessage>) {
+    fn handle_workers_messages(
+        &self,
+        tx_primary: Sender<SerializedBatchDigestMessage>,
+        dedup: StoredBatchDedup,
+        hot_cache: HotBatchCache,
+    ) {
         let (tx_helper, rx_helper) = channel(CHANNEL_CAPACITY);
-        let (tx_processor, rx_processor) = channel(CHANNEL_CAPACITY);
+        let mut tx_processors = Vec::with_capacity(REMOTE_PROCESSOR_SHARDS);
+        let shard_capacity = (CHANNEL_CAPACITY / REMOTE_PROCESSOR_SHARDS).max(256);
+        for _ in 0..REMOTE_PROCESSOR_SHARDS {
+            let (tx_processor, rx_processor) = channel(shard_capacity);
+            Processor::spawn_with_caches(
+                self.id,
+                self.store.clone(),
+                /* rx_batch */ rx_processor,
+                /* tx_digest */ tx_primary.clone(),
+                /* own_batch */ false,
+                dedup.clone(),
+                Some(hot_cache.clone()),
+            );
+            tx_processors.push(tx_processor);
+        }
 
         // Receive incoming messages from other workers.
         let mut address = self
@@ -225,26 +268,18 @@ impl Worker {
             /* handler */
             WorkerReceiverHandler {
                 tx_helper,
-                tx_processor,
+                tx_processors: Arc::new(tx_processors),
+                next_processor: Arc::new(AtomicUsize::new(0)),
             },
         );
 
         // The `Helper` is dedicated to reply to batch requests from other workers.
-        Helper::spawn(
+        Helper::spawn_with_cache(
             self.id,
             self.committee.clone(),
             self.store.clone(),
+            hot_cache,
             /* rx_request */ rx_helper,
-        );
-
-        // This `Processor` hashes and stores the batches we receive from the other workers. It then forwards the
-        // batch's digest to the `PrimaryConnector` that will send it to our primary.
-        Processor::spawn(
-            self.id,
-            self.store.clone(),
-            /* rx_batch */ rx_processor,
-            /* tx_digest */ tx_primary,
-            /* own_batch */ false,
         );
 
         info!(
@@ -258,6 +293,7 @@ impl Worker {
 #[derive(Clone)]
 struct TxReceiverHandler {
     tx_batch_maker: Sender<Transaction>,
+    yield_counter: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -269,8 +305,10 @@ impl MessageHandler for TxReceiverHandler {
             .await
             .expect("Failed to send transaction");
 
-        // Give the change to schedule other tasks.
-        tokio::task::yield_now().await;
+        // Yield periodically rather than on every transaction to avoid 35k/s reschedule overhead.
+        if self.yield_counter.fetch_add(1, Ordering::Relaxed) & 63 == 63 {
+            tokio::task::yield_now().await;
+        }
         Ok(())
     }
 }
@@ -279,7 +317,8 @@ impl MessageHandler for TxReceiverHandler {
 #[derive(Clone)]
 struct WorkerReceiverHandler {
     tx_helper: Sender<(Vec<Digest>, PublicKey)>,
-    tx_processor: Sender<SerializedBatchMessage>,
+    tx_processors: Arc<Vec<Sender<SerializedBatchMessage>>>,
+    next_processor: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -288,13 +327,29 @@ impl MessageHandler for WorkerReceiverHandler {
         // Reply with an ACK.
         let _ = writer.send(Bytes::from("Ack")).await;
 
-        // Deserialize and parse the message.
-        match bincode::deserialize(&serialized) {
-            Ok(WorkerMessage::Batch(..)) => self
-                .tx_processor
-                .send(serialized.to_vec())
+        // Fast-path `WorkerMessage::Batch` (bincode discriminant 0u32 LE + 8-byte Vec len):
+        // forward zero-copy `Bytes` directly to a parallel hashing shard without deserializing
+        // ~1,000 inner `Vec<u8>` transactions only to discard them.
+        if serialized.len() >= 12 && serialized[..4] == [0, 0, 0, 0] {
+            let shard = self.next_processor.fetch_add(1, Ordering::Relaxed)
+                % self.tx_processors.len();
+            self.tx_processors[shard]
+                .send(serialized)
                 .await
-                .expect("Failed to send batch"),
+                .expect("Failed to send batch");
+            return Ok(());
+        }
+
+        // Deserialize non-batch control frames (`BatchRequest`).
+        match bincode::deserialize(&serialized) {
+            Ok(WorkerMessage::Batch(..)) => {
+                let shard = self.next_processor.fetch_add(1, Ordering::Relaxed)
+                    % self.tx_processors.len();
+                self.tx_processors[shard]
+                    .send(serialized)
+                    .await
+                    .expect("Failed to send batch");
+            }
             Ok(WorkerMessage::BatchRequest(missing, requestor)) => self
                 .tx_helper
                 .send((missing, requestor))

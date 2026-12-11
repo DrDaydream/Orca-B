@@ -63,7 +63,7 @@ impl BatchMaker {
                 rx_batch_silent,
                 tx_message,
                 workers_addresses,
-                current_batch: Batch::with_capacity(batch_size * 2),
+                current_batch: Batch::with_capacity(2_048),
                 current_batch_size: 0,
                 network: ReliableSender::new(),
             }
@@ -76,6 +76,7 @@ impl BatchMaker {
     async fn run(&mut self) {
         let timer = sleep(Duration::from_millis(self.max_batch_delay));
         tokio::pin!(timer);
+        let mut since_yield: usize = 0;
 
         loop {
             if self.rx_batch_silent.borrow().1 {
@@ -108,7 +109,14 @@ impl BatchMaker {
                     self.current_batch.push(transaction);
                     if self.current_batch_size >= self.batch_size {
                         self.seal().await;
+                        since_yield = 0;
                         timer.as_mut().reset(Instant::now() + Duration::from_millis(self.max_batch_delay));
+                    } else {
+                        since_yield += 1;
+                        if since_yield >= 64 {
+                            since_yield = 0;
+                            tokio::task::yield_now().await;
+                        }
                     }
                 },
 
@@ -116,13 +124,11 @@ impl BatchMaker {
                 () = &mut timer => {
                     if !self.current_batch.is_empty() {
                         self.seal().await;
+                        since_yield = 0;
                     }
                     timer.as_mut().reset(Instant::now() + Duration::from_millis(self.max_batch_delay));
                 }
             }
-
-            // Give the change to schedule other tasks.
-            tokio::task::yield_now().await;
         }
     }
 
@@ -168,15 +174,15 @@ impl BatchMaker {
             info!("Batch {:?} contains {} B", digest, size);
         }
 
-        // Broadcast the batch through the network.
+        // Broadcast the batch through the network (zero-copy Bytes shared with QuorumWaiter/Processor).
         let (names, addresses): (Vec<_>, _) = self.workers_addresses.iter().cloned().unzip();
-        let bytes = Bytes::from(serialized.clone());
-        let handlers = self.network.broadcast(addresses, bytes).await;
+        let bytes = Bytes::from(serialized);
+        let handlers = self.network.broadcast(addresses, bytes.clone()).await;
 
         // Send the batch through the deliver channel for further processing.
         self.tx_message
             .send(QuorumWaiterMessage {
-                batch: serialized,
+                batch: bytes,
                 handlers: names.into_iter().zip(handlers.into_iter()).collect(),
             })
             .await

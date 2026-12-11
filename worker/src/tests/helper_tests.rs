@@ -36,3 +36,34 @@ async fn batch_reply() {
     // Ensure the requestor received the batch (ie. it did not panic).
     assert!(handle.await.is_ok());
 }
+
+#[tokio::test]
+async fn helper_serves_hot_cache_without_store_hit() {
+    let (tx_request, rx_request) = channel(1);
+    let (requestor, _) = keys().pop().unwrap();
+    let id = 0;
+    let committee = committee_with_base_port(8_100);
+
+    let path = format!(".db_test_helper_hot_cache_{}", std::process::id());
+    let _ = fs::remove_dir_all(&path);
+    let store = Store::new(&path).unwrap();
+
+    // Populate ONLY the hot RAM cache (store intentionally empty).
+    let cache = HotBatchCache::new(16);
+    let expected = Bytes::from(serialized_batch());
+    cache.insert(batch_digest(), expected.clone());
+
+    Helper::spawn_with_cache(id, committee.clone(), store, cache, rx_request);
+
+    let address = committee.worker(&requestor, &id).unwrap().worker_to_worker;
+    let handle = listener(address, Some(expected));
+    tx_request
+        .send((vec![batch_digest()], requestor))
+        .await
+        .unwrap();
+
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .is_ok());
+}

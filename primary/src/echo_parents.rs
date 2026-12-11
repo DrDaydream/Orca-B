@@ -266,6 +266,7 @@ impl Core {
                 None => continue,
             };
             let votes_only = self.echo_parents.observed.contains_key(&digest)
+                || self.awaiting_payload.contains_key(&digest)
                 || entry.historical_header.is_some();
             by_round
                 .entry((entry.round, votes_only))

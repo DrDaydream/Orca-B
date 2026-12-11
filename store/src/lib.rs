@@ -30,7 +30,7 @@ pub struct Store {
     channel: Sender<StoreCommand>,
 }
 
-const WORKER_STORE_CHANNEL_CAPACITY: usize = 100;
+const WORKER_STORE_CHANNEL_CAPACITY: usize = 1_000;
 const PRIMARY_STORE_CHANNEL_CAPACITY: usize = 200;
 const MAX_COALESCED_WRITES: usize = 64;
 

@@ -2798,3 +2798,27 @@ async fn sync_tip_request_returns_highest_quorum_round_and_ready_votes() {
         other => panic!("Expected SyncTipResponse, got {:?}", other),
     }
 }
+
+#[tokio::test]
+async fn fetch_blocks_and_parent_finish_retries_skip_awaiting_payload_headers() {
+    let mut h = Harness::new("fetch_blocks_skip_awaiting", 0);
+    let p = proposal();
+    let digest = p.block().digest();
+    h.supply_metadata(&p.header).await;
+    assert!(h.core.awaiting_payload.contains_key(&digest));
+    h.core.cancel_handlers.clear();
+
+    // Consensus FetchBlocks for a block already in awaiting_payload must NOT send CertificatesRequest.
+    h.core
+        .process_consensus_command(ConsensusCommand::FetchBlocks(
+            p.header.round,
+            vec![digest.clone()],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        h.core.cancel_handlers.is_empty(),
+        "FetchBlocks must not re-request headers already awaiting worker payload"
+    );
+    assert!(h.core.synchronizer.edges.recovery_requested(&digest));
+}

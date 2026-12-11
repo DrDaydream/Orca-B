@@ -1,4 +1,5 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
+use crate::processor::HotBatchCache;
 use crate::worker::{Round, SerializedBatchDigestMessage, WorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -42,6 +43,8 @@ pub struct Synchronizer {
     rx_message: Receiver<PrimaryWorkerMessage>,
     /// Optional channel back to the primary connector to re-notify already-stored batches.
     tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
+    /// Optional hot in-memory batch cache checked before querying RocksDB.
+    hot_cache: Option<HotBatchCache>,
     /// A network sender to send requests to the other workers.
     network: SimpleSender,
     /// Loosely keep track of the primary's round number (only used for cleanup).
@@ -75,9 +78,11 @@ impl Synchronizer {
             sync_retry_nodes,
             rx_message,
             None,
+            None,
         );
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_primary(
         name: PublicKey,
@@ -100,6 +105,34 @@ impl Synchronizer {
             sync_retry_nodes,
             rx_message,
             Some(tx_primary),
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_primary_and_cache(
+        name: PublicKey,
+        id: WorkerId,
+        committee: Committee,
+        store: Store,
+        gc_depth: Round,
+        sync_retry_delay: u64,
+        sync_retry_nodes: usize,
+        rx_message: Receiver<PrimaryWorkerMessage>,
+        tx_primary: Sender<SerializedBatchDigestMessage>,
+        hot_cache: HotBatchCache,
+    ) {
+        Self::spawn_inner(
+            name,
+            id,
+            committee,
+            store,
+            gc_depth,
+            sync_retry_delay,
+            sync_retry_nodes,
+            rx_message,
+            Some(tx_primary),
+            Some(hot_cache),
         );
     }
 
@@ -114,6 +147,7 @@ impl Synchronizer {
         sync_retry_nodes: usize,
         rx_message: Receiver<PrimaryWorkerMessage>,
         tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
+        hot_cache: Option<HotBatchCache>,
     ) {
         tokio::spawn(async move {
             Self {
@@ -126,6 +160,7 @@ impl Synchronizer {
                 sync_retry_nodes,
                 rx_message,
                 tx_primary,
+                hot_cache,
                 network: SimpleSender::new(),
                 round: Round::default(),
                 pending: HashMap::new(),
@@ -175,6 +210,21 @@ impl Synchronizer {
                             if let Some((_, _, timestamp)) = self.pending.get_mut(&digest) {
                                 *timestamp = now;
                                 missing.push(digest);
+                                continue;
+                            }
+
+                            // Fast-path RAM check before touching RocksDB.
+                            if self
+                                .hot_cache
+                                .as_ref()
+                                .map_or(false, |cache| cache.contains(&digest))
+                            {
+                                if let Some(tx_primary) = &self.tx_primary {
+                                    let ack = WorkerPrimaryMessage::OthersBatch(digest, self.id);
+                                    let serialized = bincode::serialize(&ack)
+                                        .expect("Failed to serialize OthersBatch notification");
+                                    let _ = tx_primary.send(serialized).await;
+                                }
                                 continue;
                             }
 
