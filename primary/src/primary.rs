@@ -381,6 +381,20 @@ impl Primary {
         );
         info!("Primary {} listening to ABA messages on {}", name, address);
 
+        // Decouple `OurBatch` from `OthersBatch` on the shared worker->primary TCP
+        // connection so Proposer backpressure can never head-of-line block remote
+        // batch receipts (`OthersBatch`) needed by PayloadReceiver/HeaderWaiter.
+        let (tx_our_digests_ingress, mut rx_our_digests_ingress) =
+            tokio::sync::mpsc::unbounded_channel::<(Digest, WorkerId)>();
+        let tx_our_digests_proposer = tx_our_digests;
+        tokio::spawn(async move {
+            while let Some(item) = rx_our_digests_ingress.recv().await {
+                if tx_our_digests_proposer.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         // Spawn the network receiver listening to messages from our workers.
         let mut address = committee
             .primary(&name)
@@ -391,7 +405,7 @@ impl Primary {
             address,
             /* handler */
             WorkerReceiverHandler {
-                tx_our_digests,
+                tx_our_digests: tx_our_digests_ingress,
                 tx_others_digests,
             },
         );
@@ -692,7 +706,7 @@ pub(crate) fn decode_frame<T: serde::de::DeserializeOwned>(frame: &[u8]) -> binc
 /// Defines how the network receiver handles incoming workers messages.
 #[derive(Clone)]
 struct WorkerReceiverHandler {
-    tx_our_digests: Sender<(Digest, WorkerId)>,
+    tx_our_digests: tokio::sync::mpsc::UnboundedSender<(Digest, WorkerId)>,
     tx_others_digests: Sender<(Digest, WorkerId)>,
 }
 
@@ -708,7 +722,6 @@ impl MessageHandler for WorkerReceiverHandler {
             WorkerPrimaryMessage::OurBatch(digest, worker_id) => self
                 .tx_our_digests
                 .send((digest, worker_id))
-                .await
                 .expect("Failed to send workers' digests"),
             WorkerPrimaryMessage::OthersBatch(digest, worker_id) => self
                 .tx_others_digests
@@ -717,5 +730,67 @@ impl MessageHandler for WorkerReceiverHandler {
                 .expect("Failed to send workers' digests"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod worker_ingress_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    #[tokio::test]
+    async fn our_batch_backpressure_never_blocks_others_batch_on_shared_socket() {
+        let (tx_our_bounded, _rx_our_unconsumed) = channel::<(Digest, WorkerId)>(1);
+        let (tx_our_ingress, mut rx_our_ingress) =
+            tokio::sync::mpsc::unbounded_channel::<(Digest, WorkerId)>();
+        let forwarder = tokio::spawn(async move {
+            while let Some(item) = rx_our_ingress.recv().await {
+                if tx_our_bounded.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx_others, mut rx_others) = channel::<(Digest, WorkerId)>(4);
+
+        let handler = WorkerReceiverHandler {
+            tx_our_digests: tx_our_ingress,
+            tx_others_digests: tx_others,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (server_res, client_res) = tokio::join!(listener.accept(), client_fut);
+        let (server_sock, _) = server_res.unwrap();
+        let _client_sock = client_res.unwrap();
+        let (mut writer, _) = Framed::new(server_sock, LengthDelimitedCodec::new()).split();
+
+        // Flood OurBatch frames well beyond the bounded Proposer channel capacity (1).
+        for i in 0u8..8 {
+            let msg = WorkerPrimaryMessage::OurBatch(Digest([i; 32]), 0);
+            let bytes = Bytes::from(bincode::serialize(&msg).unwrap());
+            timeout(Duration::from_secs(1), handler.dispatch(&mut writer, bytes))
+                .await
+                .expect("OurBatch must not block WorkerReceiverHandler")
+                .unwrap();
+        }
+
+        // An OthersBatch arriving immediately after must still reach PayloadReceiver.
+        let remote_digest = Digest([99; 32]);
+        let msg = WorkerPrimaryMessage::OthersBatch(remote_digest.clone(), 0);
+        let bytes = Bytes::from(bincode::serialize(&msg).unwrap());
+        timeout(Duration::from_secs(1), handler.dispatch(&mut writer, bytes))
+            .await
+            .expect("OthersBatch was head-of-line blocked by OurBatch")
+            .unwrap();
+
+        let received = timeout(Duration::from_secs(1), rx_others.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, (remote_digest, 0));
+        forwarder.abort();
     }
 }

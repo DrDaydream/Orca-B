@@ -403,7 +403,7 @@ impl Proposer {
                         self.apply_parents(parents, weak_edges, virtual_edges, round).await;
                     }
                 }
-                Some((digest, worker_id)) = self.rx_workers.recv(), if self.digests.len() < self.max_batches_per_header().saturating_mul(4) => {
+                Some((digest, worker_id)) = self.rx_workers.recv() => {
                     #[cfg(feature = "benchmark")]
                     info!("Benchmark proposer received batch {:?} worker {}", digest, worker_id);
                     self.payload_size += digest.size();

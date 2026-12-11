@@ -41,12 +41,28 @@ impl Store {
         Self { channel }
     }
 
+    /// Worker store is tuned for high-throughput 500 KB batch ingestion without
+    /// hitting default RocksDB L0 write-slowdown/stop stalls or blocking Tokio workers.
     pub fn new(path: &str) -> StoreResult<Self> {
-        let db = rocksdb::DB::open_default(path)?;
-        Self::spawn(
-            db,
-            rocksdb::WriteOptions::default(),
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.set_max_background_jobs(8);
+        options.set_write_buffer_size(256 * 1024 * 1024);
+        options.set_max_write_buffer_number(6);
+        options.set_min_write_buffer_number_to_merge(2);
+        options.set_level_zero_file_num_compaction_trigger(8);
+        options.set_level_zero_slowdown_writes_trigger(64);
+        options.set_level_zero_stop_writes_trigger(128);
+        options.set_max_bytes_for_level_base(1024 * 1024 * 1024);
+        options.set_target_file_size_base(256 * 1024 * 1024);
+        options.set_compression_type(rocksdb::DBCompressionType::None);
+        let mut write_opts = rocksdb::WriteOptions::default();
+        write_opts.disable_wal(true);
+        Self::spawn_blocking(
+            rocksdb::DB::open(&options, path)?,
+            write_opts,
             WORKER_STORE_CHANNEL_CAPACITY,
+            "worker-store",
         )
     }
 
@@ -65,6 +81,7 @@ impl Store {
             rocksdb::DB::open(&options, path)?,
             rocksdb::WriteOptions::default(),
             PRIMARY_STORE_CHANNEL_CAPACITY,
+            "primary-store",
         )
     }
 
@@ -72,11 +89,12 @@ impl Store {
         db: rocksdb::DB,
         write_opts: rocksdb::WriteOptions,
         channel_capacity: usize,
+        thread_name: &str,
     ) -> StoreResult<Self> {
         let mut obligations = ReadWaiters::new();
         let (tx, mut rx) = channel(channel_capacity);
         std::thread::Builder::new()
-            .name("primary-store".into())
+            .name(thread_name.into())
             .spawn(move || {
                 let mut next_prune = Instant::now() + Duration::from_secs(1);
                 let mut pending_command: Option<StoreCommand> = None;
@@ -202,93 +220,6 @@ impl Store {
         }
     }
 
-    fn spawn(
-        db: rocksdb::DB,
-        write_opts: rocksdb::WriteOptions,
-        channel_capacity: usize,
-    ) -> StoreResult<Self> {
-        let mut obligations = ReadWaiters::new();
-        let (tx, mut rx) = channel(channel_capacity);
-        tokio::spawn(async move {
-            // HeaderWaiter cancels incomplete reads during GC, including keys that may never arrive.
-            let mut next_prune = Instant::now() + Duration::from_secs(1);
-            while let Some(command) = rx.recv().await {
-                if !obligations.is_empty() && Instant::now() >= next_prune {
-                    obligations.retain(|_, waiters| {
-                        waiters.retain(|waiter| !waiter.is_closed());
-                        !waiters.is_empty()
-                    });
-                    next_prune = Instant::now() + Duration::from_secs(1);
-                }
-                match command {
-                    StoreCommand::Write(key, value) => {
-                        Self::put_with_options(&db, &mut obligations, key, value, &write_opts);
-                    }
-                    StoreCommand::WriteBatch(entries) => {
-                        Self::put_batch(&db, &mut obligations, entries, &write_opts);
-                    }
-                    StoreCommand::WriteBatchIfAbsent(entries, sender) => {
-                        // This actor owns every write, so the existence check and
-                        // atomic batch cannot race with another writer.
-                        let result = (|| -> StoreResult<BTreeMap<Key, Value>> {
-                            let mut batch = rocksdb::WriteBatch::default();
-                            let mut inserted = BTreeMap::new();
-                            for (key, value) in entries {
-                                // A pinned read avoids copying an existing payload.
-                                if db.get_pinned(&key)?.is_none() {
-                                    batch.put(&key, &value);
-                                    inserted.insert(key, value);
-                                }
-                            }
-                            if !inserted.is_empty() {
-                                db.write_opt(batch, &write_opts)?;
-                            }
-                            Ok(inserted)
-                        })();
-                        match result {
-                            Ok(inserted) => {
-                                let count = inserted.len();
-                                // Publish notifications only after the entire
-                                // batch succeeds, including its metadata marker.
-                                for (key, value) in inserted {
-                                    if let Some(senders) = obligations.remove(&key) {
-                                        for waiter in senders {
-                                            let _ = waiter.send(Ok(value.clone()));
-                                        }
-                                    }
-                                }
-                                let _ = sender.send(Ok(count));
-                            }
-                            Err(error) => {
-                                let _ = sender.send(Err(error));
-                            }
-                        }
-                    }
-                    StoreCommand::RestoreWorkerReceipts(sender) => {
-                        let _ = sender.send(Self::restore_worker_receipts(&db));
-                    }
-                    StoreCommand::Read(key, sender) => {
-                        let response = db.get(&key);
-                        let _ = sender.send(response);
-                    }
-                    StoreCommand::NotifyRead(key, sender) => {
-                        let response = db.get(&key);
-                        match response {
-                            Ok(None) => obligations
-                                .entry(key)
-                                .or_insert_with(VecDeque::new)
-                                .push_back(sender),
-                            _ => {
-                                let _ = sender.send(response.map(|x| x.unwrap()));
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Self { channel: tx })
-    }
-
     fn put_batch(
         db: &rocksdb::DB,
         obligations: &mut ReadWaiters,
@@ -323,6 +254,7 @@ impl Store {
         Self::put_with_options(db, obligations, key, value, &rocksdb::WriteOptions::default());
     }
 
+    #[cfg(test)]
     fn put_with_options(
         db: &rocksdb::DB,
         obligations: &mut ReadWaiters,
