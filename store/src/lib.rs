@@ -42,23 +42,12 @@ impl Store {
         Self { channel }
     }
 
-    /// Worker store keeps WAL and Snappy compression enabled (matching Bullshark)
-    /// while configuring background compaction threads and write buffers to avoid
-    /// single-threaded RocksDB 8.x L0 write-slowdown stalls.
+    /// Worker store uses default RocksDB options (Snappy + WAL, matching Bullshark)
+    /// and only increases background compaction/flush threads to 8.
     pub fn new(path: &str) -> StoreResult<Self> {
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
         options.set_max_background_jobs(8);
-        options.set_write_buffer_size(256 * 1024 * 1024);
-        options.set_max_write_buffer_number(6);
-        options.set_min_write_buffer_number_to_merge(2);
-        options.set_level_zero_file_num_compaction_trigger(8);
-        options.set_level_zero_slowdown_writes_trigger(64);
-        options.set_level_zero_stop_writes_trigger(128);
-        options.set_max_bytes_for_level_base(1024 * 1024 * 1024);
-        options.set_target_file_size_base(256 * 1024 * 1024);
-        options.set_level_compaction_dynamic_level_bytes(false);
-        options.set_compression_type(rocksdb::DBCompressionType::Snappy);
         Self::spawn_blocking(
             rocksdb::DB::open(&options, path)?,
             rocksdb::WriteOptions::default(),
