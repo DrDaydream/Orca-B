@@ -78,6 +78,7 @@ impl Harness {
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
+                awaiting_payload: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -2460,4 +2461,43 @@ async fn missing_worker_batches_are_repaired_before_echo_without_blocking_other_
     .await
     .unwrap();
     run.abort();
+}
+
+#[tokio::test]
+async fn metadata_arrival_suppresses_redundant_proposal_repair_while_awaiting_payload() {
+    let mut h = Harness::new("awaiting_payload_suppresses_repair", 0);
+    let p = proposal();
+    let digest = p.block().digest();
+    let echoes = votes(&p.header, GrbcPhase::Echo);
+    let readies = votes(&p.header, GrbcPhase::Ready);
+
+    // First vote arrives before the header: Core records it as missing and requests repair.
+    h.core.process_grbc_vote(echoes[1].clone()).await.unwrap();
+    assert!(h.core.missing_proposals.contains_key(&digest));
+    let initial_requests = h.core.cancel_handlers.get(&p.header.round).map_or(0, Vec::len);
+    assert_eq!(initial_requests, 1);
+
+    // Authenticated metadata arrives (header is now in HeaderWaiter awaiting local worker batches).
+    h.supply_metadata(&p.header).await;
+    assert!(!h.core.missing_proposals.contains_key(&digest));
+    assert_eq!(h.core.awaiting_payload.get(&digest), Some(&p.header.round));
+
+    // Additional votes and repair retries must buffer votes without re-requesting the header.
+    h.core.process_grbc_vote(echoes[2].clone()).await.unwrap();
+    h.core.process_grbc_vote(readies[1].clone()).await.unwrap();
+    h.core.process_grbc_vote(readies[2].clone()).await.unwrap();
+    h.core.retry_missing_proposals().await;
+    assert!(h.core.missing_proposals.is_empty());
+    assert_eq!(
+        h.core.cancel_handlers.get(&p.header.round).map_or(0, Vec::len),
+        initial_requests
+    );
+
+    // Once worker receipts arrive and Stored(header) enters Core, buffered votes advance GRBC.
+    h.core
+        .process_stored_proposal(StoredProposalHeader::Stored(p.header.clone(), None))
+        .await
+        .unwrap();
+    assert!(!h.core.awaiting_payload.contains_key(&digest));
+    assert_eq!(h.grades(), vec![1, 2]);
 }

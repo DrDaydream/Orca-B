@@ -128,6 +128,9 @@ pub struct Core {
     local_votes: HashMap<Digest, SavedVotes>,
     deferred_vote_blocks: usize,
     missing_proposals: HashMap<Digest, (Round, Instant)>,
+    /// Authenticated headers already handed to `HeaderWaiter` for worker batch sync.
+    /// Prevents redundant `CertificatesRequest` storms while waiting on local worker receipts.
+    awaiting_payload: HashMap<Digest, Round>,
     pending_votes: HashMap<Digest, Vec<VerifiedGrbcVote>>,
     /// Aggregates certificates to use as parents for new headers.
     accepted: BTreeMap<Round, BTreeMap<PublicKey, Digest>>,
@@ -217,6 +220,7 @@ impl Core {
                 local_votes: HashMap::new(),
                 deferred_vote_blocks: 0,
                 missing_proposals: HashMap::new(),
+                awaiting_payload: HashMap::new(),
                 pending_votes: HashMap::new(),
                 accepted: BTreeMap::new(),
                 finish_jump_parents: BTreeMap::new(),
@@ -278,6 +282,7 @@ impl Core {
                 .insert((header.round, header.author));
         }
         if self.grbc_finished(&header.id) || self.proposal_headers.contains_key(&header.id) {
+            self.awaiting_payload.remove(&block_digest);
             self.synchronizer.edges.finish_recovery(&block_digest);
             return Ok(());
         }
@@ -290,6 +295,11 @@ impl Core {
             return Ok(());
         }
         if stored {
+            self.missing_proposals.remove(&block_digest);
+            self.awaiting_payload.remove(&block_digest);
+        } else if header.round >= self.gc_round {
+            self.awaiting_payload
+                .insert(block_digest.clone(), header.round);
             self.missing_proposals.remove(&block_digest);
         }
         if let Some(pending) = self.pending_headers.get_mut(&block_digest) {
@@ -602,6 +612,7 @@ impl Core {
         for block in &blocks {
             let header = &block.header;
             let digest = block.digest();
+            self.awaiting_payload.remove(&digest);
             self.synchronizer.edges.finish_recovery(&digest);
             // Usually Core already observed this header. The store fallback
             // also covers a stored result still waiting for Core registration.
@@ -792,10 +803,11 @@ impl Core {
                 return Ok(());
             }
             pending.push(vote.clone());
-            if self
-                .pending_headers
-                .get(&digest)
-                .map_or(false, |entry| entry.stored)
+            if self.awaiting_payload.contains_key(&digest)
+                || self
+                    .pending_headers
+                    .get(&digest)
+                    .map_or(false, |entry| entry.stored)
             {
                 return Ok(());
             }
@@ -984,6 +996,7 @@ impl Core {
             return Ok(false);
         }
         let digest = block.digest();
+        self.awaiting_payload.remove(&digest);
         self.store
             .write_batch(vec![
                 (digest.to_vec(), bincode::serialize(block)?),
@@ -1496,6 +1509,7 @@ impl Core {
             .retain(|id, _| headers.contains_key(id));
         self.missing_proposals
             .retain(|_, (round, _)| *round >= gc_round);
+        self.awaiting_payload.retain(|_, round| *round >= gc_round);
         self.local_votes
             .retain(|_, saved| saved.votes.first().map_or(false, |v| v.round >= gc_round));
         self.deferred_vote_blocks = self

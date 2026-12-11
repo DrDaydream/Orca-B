@@ -9,7 +9,7 @@ use futures::future::try_join_all;
 use futures::stream::futures_unordered::FuturesUnordered;
 use futures::stream::StreamExt as _;
 use log::{debug, error};
-use network::SimpleSender;
+use network::{CancelHandler, ReliableSender, SimpleSender};
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,6 +23,14 @@ use tokio::time::{sleep, Duration, Instant};
 /// The resolution of the timer that checks whether we received replies to our sync requests, and triggers
 /// new sync requests if we didn't.
 const TIMER_RESOLUTION: u64 = 1_000;
+/// Upper bound (in ms) before retrying a pending worker batch sync request via another peer.
+const BATCH_SYNC_RETRY_DELAY: u64 = 2_000;
+
+struct BatchSyncRequest {
+    round: Round,
+    author: PublicKey,
+    last_sent_ms: u128,
+}
 
 /// The commands that can be sent to the `Waiter`.
 #[derive(Debug)]
@@ -184,6 +192,100 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.id, h.id);
     }
+
+    #[tokio::test]
+    async fn batch_sync_uses_reliable_sender_and_retries_via_another_peer() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+        let self_name = keys()[0].0;
+        let mut c = committee();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        c.authorities
+            .get_mut(&self_name)
+            .unwrap()
+            .workers
+            .get_mut(&0)
+            .unwrap()
+            .primary_to_worker = listener.local_addr().unwrap();
+
+        let path = format!(".db_test_grbc_batch_retry_{}", std::process::id());
+        let mut store = Store::new(&path).unwrap();
+        let (tx_sync, rx_sync) = channel(10);
+        let (tx_core, mut rx_core) = channel(10);
+        HeaderWaiter::spawn(
+            self_name,
+            c,
+            store.clone(),
+            Arc::new(AtomicU64::new(0)),
+            50,
+            50,
+            3,
+            rx_sync,
+            tx_core,
+        );
+
+        let mut h = crate::common::headers().remove(1);
+        assert_ne!(h.author, self_name);
+        let digest = Digest([93; 32]);
+        h.payload.insert(digest.clone(), 0);
+        let mut missing = HashMap::new();
+        missing.insert(digest.clone(), 0);
+        tx_sync
+            .send(WaiterMessage::SyncBatches(missing, h.clone()))
+            .await
+            .unwrap();
+
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = Framed::new(socket, LengthDelimitedCodec::new());
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.send(Bytes::from_static(b"Ack")).await.unwrap();
+        match bincode::deserialize::<PrimaryWorkerMessage>(&first).unwrap() {
+            PrimaryWorkerMessage::Synchronize(digests, target) => {
+                assert_eq!(digests, vec![digest.clone()]);
+                assert_eq!(target, h.author);
+            }
+            other => panic!("Expected initial Synchronize, got {:?}", other),
+        }
+
+        // Wait for the timer retry; it must pick a peer different from the original author.
+        let retry = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.send(Bytes::from_static(b"Ack")).await.unwrap();
+        match bincode::deserialize::<PrimaryWorkerMessage>(&retry).unwrap() {
+            PrimaryWorkerMessage::Synchronize(digests, target) => {
+                assert_eq!(digests, vec![digest.clone()]);
+                assert_ne!(target, h.author);
+                assert_ne!(target, self_name);
+            }
+            other => panic!("Expected retry Synchronize, got {:?}", other),
+        }
+
+        // Once the worker batch receipt arrives, the header resumes and retries stop.
+        store.write(worker_batch_key(&digest, 0), vec![1]).await;
+        let resumed = tokio::time::timeout(Duration::from_secs(2), rx_core.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, h.id);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1200), stream.next())
+                .await
+                .is_err(),
+            "No further batch sync retries should be sent after receipt arrives"
+        );
+    }
 }
 
 /// Waits for missing parent certificates and batches' digests.
@@ -209,14 +311,18 @@ pub struct HeaderWaiter {
     /// Loops back to the core headers for which we got all parents and batches.
     tx_core: Sender<Header>,
 
-    /// Network driver allowing to send messages.
+    /// Network driver allowing to send messages to peer primaries.
     network: SimpleSender,
+    /// Reliable sender for local primary-to-worker batch synchronization.
+    worker_network: ReliableSender,
+    /// Keeps cancel handlers alive for in-flight local worker sync requests.
+    worker_handlers: HashMap<Round, Vec<CancelHandler>>,
     /// Keeps the digests of the all certificates for which we sent a sync request,
     /// along with a timestamp (`u128`) indicating when we sent the request.
     parent_requests: HashMap<Digest, (Round, u128)>,
     virtual_requests: HashMap<Digest, (Round, u128)>,
     // The same digest on a different worker needs a separate availability receipt.
-    batch_requests: HashMap<(Digest, WorkerId), Round>,
+    batch_requests: HashMap<(Digest, WorkerId), BatchSyncRequest>,
     /// List of digests (either certificates, headers or tx batch) that are waiting
     /// to be processed. Their processing will resume when we get all their dependencies.
     pending: HashMap<Digest, (Round, PublicKey, Sender<()>, bool)>,
@@ -248,6 +354,8 @@ impl HeaderWaiter {
                 rx_synchronizer,
                 tx_core,
                 network: SimpleSender::new(),
+                worker_network: ReliableSender::new(),
+                worker_handlers: HashMap::new(),
                 parent_requests: HashMap::new(),
                 virtual_requests: HashMap::new(),
                 batch_requests: HashMap::new(),
@@ -327,6 +435,41 @@ impl HeaderWaiter {
         }
     }
 
+    async fn send_worker_sync(
+        &mut self,
+        worker_id: WorkerId,
+        digests: Vec<Digest>,
+        target: PublicKey,
+        round: Round,
+    ) {
+        if digests.is_empty() {
+            return;
+        }
+        let address = self
+            .committee
+            .worker(&self.name, &worker_id)
+            .expect("Missing local worker for a verified header")
+            .primary_to_worker;
+        let message = PrimaryWorkerMessage::Synchronize(digests, target);
+        let bytes =
+            bincode::serialize(&message).expect("Failed to serialize batch sync request");
+        let handler = self.worker_network.send(address, Bytes::from(bytes)).await;
+        self.worker_handlers.entry(round).or_default().push(handler);
+    }
+
+    fn pick_batch_retry_target(&self, author: PublicKey) -> PublicKey {
+        let others = self.committee.others_primaries(&self.name);
+        let alternatives: Vec<PublicKey> = others
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| *name != author)
+            .collect();
+        alternatives
+            .choose(&mut rand::thread_rng())
+            .copied()
+            .unwrap_or(author)
+    }
+
     /// Main loop listening to the `Synchronizer` messages.
     async fn run(&mut self) {
         let mut waiting = FuturesUnordered::new();
@@ -374,21 +517,25 @@ impl HeaderWaiter {
                             waiting.push(fut);
 
                             // Ask our worker to fetch missing bytes from the header author's worker.
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .expect("Failed to measure time")
+                                .as_millis();
                             let mut requires_sync = HashMap::new();
                             for (digest, worker_id) in missing {
                                 self.batch_requests.entry((digest.clone(), worker_id))
-                                    .and_modify(|last| *last = round.max(*last))
+                                    .and_modify(|req| req.round = round.max(req.round))
                                     .or_insert_with(|| {
                                         requires_sync.entry(worker_id).or_insert_with(Vec::new).push(digest);
-                                        round
+                                        BatchSyncRequest {
+                                            round,
+                                            author,
+                                            last_sent_ms: now,
+                                        }
                                     });
                             }
                             for (worker_id, digests) in requires_sync {
-                                let address = self.committee.worker(&self.name, &worker_id)
-                                    .expect("Missing local worker for a verified header").primary_to_worker;
-                                let message = PrimaryWorkerMessage::Synchronize(digests, author);
-                                let bytes = bincode::serialize(&message).expect("Failed to serialize batch sync request");
-                                self.network.send(address, Bytes::from(bytes)).await;
+                                self.send_worker_sync(worker_id, digests, author, round).await;
                             }
                         }
                         WaiterMessage::Committed(blocks) => {
@@ -516,6 +663,58 @@ impl HeaderWaiter {
                         .collect();
                     self.request_parents(retry, addresses, self.sync_retry_nodes).await;
 
+                    // Reap completed local worker sync acknowledgements.
+                    for handlers in self.worker_handlers.values_mut() {
+                        handlers.retain_mut(|handler| {
+                            matches!(
+                                handler.try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            )
+                        });
+                    }
+                    self.worker_handlers.retain(|_, handlers| !handlers.is_empty());
+
+                    // Retry overdue worker batch sync requests via another committee peer.
+                    let batch_retry_delay = self.sync_retry_delay.min(BATCH_SYNC_RETRY_DELAY) as u128;
+                    let due_batches: Vec<(Digest, WorkerId, Round, PublicKey)> = self
+                        .batch_requests
+                        .iter()
+                        .filter(|(_, req)| req.last_sent_ms + batch_retry_delay <= now)
+                        .map(|((digest, worker_id), req)| (digest.clone(), *worker_id, req.round, req.author))
+                        .collect();
+                    let mut retry_batches: HashMap<(WorkerId, PublicKey), (Round, Vec<Digest>)> = HashMap::new();
+                    for (digest, worker_id, round, author) in due_batches {
+                        if self
+                            .store
+                            .read(worker_batch_key(&digest, worker_id))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            self.batch_requests.remove(&(digest, worker_id));
+                            continue;
+                        }
+                        if let Some(req) = self.batch_requests.get_mut(&(digest.clone(), worker_id)) {
+                            req.last_sent_ms = now;
+                        }
+                        let entry = retry_batches
+                            .entry((worker_id, author))
+                            .or_insert_with(|| (round, Vec::new()));
+                        entry.0 = entry.0.max(round);
+                        entry.1.push(digest);
+                    }
+                    for ((worker_id, author), (round, digests)) in retry_batches {
+                        let target = self.pick_batch_retry_target(author);
+                        debug!(
+                            "Retrying sync for {} worker {} batches via {:?}",
+                            digests.len(),
+                            worker_id,
+                            target
+                        );
+                        self.send_worker_sync(worker_id, digests, target, round).await;
+                    }
+
                     // Reschedule the timer.
                     timer.as_mut().reset(Instant::now() + Duration::from_millis(TIMER_RESOLUTION));
                 }
@@ -534,7 +733,8 @@ impl HeaderWaiter {
                 }
                 self.pending
                     .retain(|_, (r, _, _, recovery)| *r >= gc_round || *recovery);
-                self.batch_requests.retain(|_, r| *r >= gc_round);
+                self.batch_requests.retain(|_, req| req.round >= gc_round);
+                self.worker_handlers.retain(|r, _| *r >= gc_round);
                 self.parent_requests.retain(|_, (r, _)| *r > gc_round);
                 self.virtual_requests.retain(|_, (r, _)| *r > gc_round);
             }
