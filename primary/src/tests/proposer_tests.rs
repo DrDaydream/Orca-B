@@ -244,7 +244,7 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
     let (tx_batches, rx_batches) = channel(32);
     let (tx_headers, mut rx_headers) = channel(8);
 
-    // header_size = 64 => base 2 digests, 8x burst cap = 16 batch digests per header.
+    // header_size = 64 => base 2 digests, 4x burst cap = 8 batch digests per header.
     Proposer::spawn(
         name,
         &committee(),
@@ -256,8 +256,8 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
         tx_headers,
     );
 
-    // Queue 17 batches before proposing round 1.
-    for i in 1u8..=17 {
+    // Queue 9 batches before proposing round 1.
+    for i in 1u8..=9 {
         tx_batches.send((Digest([i; 32]), 0)).await.unwrap();
     }
 
@@ -266,9 +266,9 @@ async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round(
         .unwrap()
         .unwrap();
     assert_eq!(h1.round, 1);
-    assert_eq!(h1.payload.len(), 16);
+    assert_eq!(h1.payload.len(), 8);
 
-    // Supply round-1 parents; the 17th batch carries over cleanly into round 2.
+    // Supply round-1 parents; the 9th batch carries over cleanly into round 2.
     tx_parents
         .send((vec![Digest([100; 32])], Vec::new(), Vec::new(), 1))
         .await

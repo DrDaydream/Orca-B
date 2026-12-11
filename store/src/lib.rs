@@ -22,6 +22,7 @@ pub enum StoreCommand {
     WriteBatchIfAbsent(BTreeMap<Key, Value>, oneshot::Sender<StoreResult<usize>>),
     RestoreWorkerReceipts(oneshot::Sender<StoreResult<()>>),
     Read(Key, oneshot::Sender<StoreResult<Option<Value>>>),
+    ExistsMany(Vec<Key>, oneshot::Sender<StoreResult<Vec<bool>>>),
     NotifyRead(Key, oneshot::Sender<StoreResult<Value>>),
 }
 
@@ -30,7 +31,7 @@ pub struct Store {
     channel: Sender<StoreCommand>,
 }
 
-const WORKER_STORE_CHANNEL_CAPACITY: usize = 1_000;
+const WORKER_STORE_CHANNEL_CAPACITY: usize = 100;
 const PRIMARY_STORE_CHANNEL_CAPACITY: usize = 200;
 const MAX_COALESCED_WRITES: usize = 64;
 
@@ -41,8 +42,9 @@ impl Store {
         Self { channel }
     }
 
-    /// Worker store is tuned for high-throughput 500 KB batch ingestion without
-    /// hitting default RocksDB L0 write-slowdown/stop stalls or blocking Tokio workers.
+    /// Worker store keeps WAL and Snappy compression enabled (matching Bullshark)
+    /// while configuring background compaction threads and write buffers to avoid
+    /// single-threaded RocksDB 8.x L0 write-slowdown stalls.
     pub fn new(path: &str) -> StoreResult<Self> {
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
@@ -55,19 +57,18 @@ impl Store {
         options.set_level_zero_stop_writes_trigger(128);
         options.set_max_bytes_for_level_base(1024 * 1024 * 1024);
         options.set_target_file_size_base(256 * 1024 * 1024);
-        options.set_compression_type(rocksdb::DBCompressionType::None);
-        let mut write_opts = rocksdb::WriteOptions::default();
-        write_opts.disable_wal(true);
+        options.set_level_compaction_dynamic_level_bytes(false);
+        options.set_compression_type(rocksdb::DBCompressionType::Snappy);
         Self::spawn_blocking(
             rocksdb::DB::open(&options, path)?,
-            write_opts,
+            rocksdb::WriteOptions::default(),
             WORKER_STORE_CHANNEL_CAPACITY,
             "worker-store",
         )
     }
 
-    /// Primary store keeps WAL enabled while absorbing flush bursts without
-    /// stalling protocol progress or blocking Tokio async worker threads.
+    /// Primary store keeps WAL and Snappy compression enabled while absorbing
+    /// flush bursts without stalling protocol progress or blocking Tokio threads.
     pub fn new_primary(path: &str) -> StoreResult<Self> {
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
@@ -76,7 +77,8 @@ impl Store {
         options.set_max_write_buffer_number(4);
         options.set_level_zero_slowdown_writes_trigger(64);
         options.set_level_zero_stop_writes_trigger(128);
-        options.set_compression_type(rocksdb::DBCompressionType::None);
+        options.set_level_compaction_dynamic_level_bytes(false);
+        options.set_compression_type(rocksdb::DBCompressionType::Snappy);
         Self::spawn_blocking(
             rocksdb::DB::open(&options, path)?,
             rocksdb::WriteOptions::default(),
@@ -200,6 +202,16 @@ impl Store {
             }
             StoreCommand::Read(key, sender) => {
                 let response = db.get(&key);
+                let _ = sender.send(response);
+            }
+            StoreCommand::ExistsMany(keys, sender) => {
+                let response = (|| -> StoreResult<Vec<bool>> {
+                    let mut present = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        present.push(db.get_pinned(&key)?.is_some());
+                    }
+                    Ok(present)
+                })();
                 let _ = sender.send(response);
             }
             StoreCommand::NotifyRead(key, sender) => {
@@ -336,6 +348,25 @@ impl Store {
         receiver
             .await
             .expect("Failed to receive reply to Read command from store")
+    }
+
+    /// Check existence of many keys in a single FIFO store command using pinned reads
+    /// (avoiding N queue round-trips and avoiding copying 500 KB batch values).
+    pub async fn exists_many(&mut self, keys: Vec<Key>) -> StoreResult<Vec<bool>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sender, receiver) = oneshot::channel();
+        if let Err(e) = self
+            .channel
+            .send(StoreCommand::ExistsMany(keys, sender))
+            .await
+        {
+            panic!("Failed to send ExistsMany command to store: {}", e);
+        }
+        receiver
+            .await
+            .expect("Failed to receive reply to ExistsMany command from store")
     }
 
     /// Atomically insert missing immutable values and return the number inserted.

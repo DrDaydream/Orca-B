@@ -28,7 +28,7 @@ async fn hash_and_store() {
     // Send a batch to the `Processor`.
     let message = WorkerMessage::Batch(batch());
     let serialized = bincode::serialize(&message).unwrap();
-    tx_batch.send(Bytes::from(serialized.clone())).await.unwrap();
+    tx_batch.send(serialized.clone()).await.unwrap();
 
     // Ensure the `Processor` outputs the batch's digest.
     let output = rx_digest.recv().await.unwrap();
@@ -65,7 +65,7 @@ async fn duplicate_batches_skip_redundant_store_writes_but_still_notify() {
             .try_into()
             .unwrap(),
     );
-    tx_batch.send(Bytes::from(serialized.clone())).await.unwrap();
+    tx_batch.send(serialized.clone()).await.unwrap();
     let first = timeout(Duration::from_secs(2), rx_digest.recv())
         .await
         .unwrap()
@@ -75,7 +75,7 @@ async fn duplicate_batches_skip_redundant_store_writes_but_still_notify() {
     // Overwrite with a sentinel in RocksDB, then send the exact same batch again.
     let sentinel = b"sentinel-not-overwritten".to_vec();
     store.write(digest.to_vec(), sentinel.clone()).await;
-    tx_batch.send(Bytes::from(serialized)).await.unwrap();
+    tx_batch.send(serialized).await.unwrap();
     let second = timeout(Duration::from_secs(2), rx_digest.recv())
         .await
         .unwrap()

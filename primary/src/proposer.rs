@@ -263,7 +263,7 @@ impl Proposer {
     }
 
     fn max_batches_per_header(&self) -> usize {
-        const MAX_HEADER_BURST_MULTIPLIER: usize = 8;
+        const MAX_HEADER_BURST_MULTIPLIER: usize = 4;
         if self.header_size == 0 {
             return usize::MAX;
         }

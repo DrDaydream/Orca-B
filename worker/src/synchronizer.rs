@@ -1,5 +1,4 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::processor::HotBatchCache;
 use crate::worker::{Round, SerializedBatchDigestMessage, WorkerMessage};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -43,8 +42,6 @@ pub struct Synchronizer {
     rx_message: Receiver<PrimaryWorkerMessage>,
     /// Optional channel back to the primary connector to re-notify already-stored batches.
     tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
-    /// Optional hot in-memory batch cache checked before querying RocksDB.
-    hot_cache: Option<HotBatchCache>,
     /// A network sender to send requests to the other workers.
     network: SimpleSender,
     /// Loosely keep track of the primary's round number (only used for cleanup).
@@ -78,11 +75,9 @@ impl Synchronizer {
             sync_retry_nodes,
             rx_message,
             None,
-            None,
         );
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_primary(
         name: PublicKey,
@@ -105,34 +100,6 @@ impl Synchronizer {
             sync_retry_nodes,
             rx_message,
             Some(tx_primary),
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_primary_and_cache(
-        name: PublicKey,
-        id: WorkerId,
-        committee: Committee,
-        store: Store,
-        gc_depth: Round,
-        sync_retry_delay: u64,
-        sync_retry_nodes: usize,
-        rx_message: Receiver<PrimaryWorkerMessage>,
-        tx_primary: Sender<SerializedBatchDigestMessage>,
-        hot_cache: HotBatchCache,
-    ) {
-        Self::spawn_inner(
-            name,
-            id,
-            committee,
-            store,
-            gc_depth,
-            sync_retry_delay,
-            sync_retry_nodes,
-            rx_message,
-            Some(tx_primary),
-            Some(hot_cache),
         );
     }
 
@@ -147,7 +114,6 @@ impl Synchronizer {
         sync_retry_nodes: usize,
         rx_message: Receiver<PrimaryWorkerMessage>,
         tx_primary: Option<Sender<SerializedBatchDigestMessage>>,
-        hot_cache: Option<HotBatchCache>,
     ) {
         tokio::spawn(async move {
             Self {
@@ -160,7 +126,6 @@ impl Synchronizer {
                 sync_retry_nodes,
                 rx_message,
                 tx_primary,
-                hot_cache,
                 network: SimpleSender::new(),
                 round: Round::default(),
                 pending: HashMap::new(),
@@ -204,6 +169,7 @@ impl Synchronizer {
                             .as_millis();
 
                         let mut missing = Vec::new();
+                        let mut to_check = Vec::new();
                         for digest in digests {
                             // If we are already waiting for this digest, forward the primary's
                             // retry immediately to the new target instead of swallowing it.
@@ -212,52 +178,50 @@ impl Synchronizer {
                                 missing.push(digest);
                                 continue;
                             }
+                            to_check.push(digest);
+                        }
 
-                            // Fast-path RAM check before touching RocksDB.
-                            if self
-                                .hot_cache
-                                .as_ref()
-                                .map_or(false, |cache| cache.contains(&digest))
-                            {
-                                if let Some(tx_primary) = &self.tx_primary {
-                                    let ack = WorkerPrimaryMessage::OthersBatch(digest, self.id);
-                                    let serialized = bincode::serialize(&ack)
-                                        .expect("Failed to serialize OthersBatch notification");
-                                    let _ = tx_primary.send(serialized).await;
-                                }
-                                continue;
-                            }
+                        if !to_check.is_empty() {
+                            let keys: Vec<Vec<u8>> =
+                                to_check.iter().map(|d| d.to_vec()).collect();
+                            match self.store.exists_many(keys).await {
+                                Ok(present_flags) => {
+                                    for (digest, present) in
+                                        to_check.into_iter().zip(present_flags.into_iter())
+                                    {
+                                        if present {
+                                            // The batch is already persisted locally; re-notify the primary
+                                            // so HeaderWaiter cannot stay stuck if an earlier OthersBatch
+                                            // notification was missed or dropped.
+                                            if let Some(tx_primary) = &self.tx_primary {
+                                                let ack =
+                                                    WorkerPrimaryMessage::OthersBatch(digest, self.id);
+                                                let serialized = bincode::serialize(&ack)
+                                                    .expect("Failed to serialize OthersBatch notification");
+                                                let _ = tx_primary.send(serialized).await;
+                                            }
+                                        } else {
+                                            missing.push(digest.clone());
+                                            debug!("Requesting sync for batch {}", digest);
 
-                            // Check if we received the batch in the meantime.
-                            match self.store.read(digest.to_vec()).await {
-                                Ok(None) => {
-                                    missing.push(digest.clone());
-                                    debug!("Requesting sync for batch {}", digest);
-                                },
-                                Ok(Some(_)) => {
-                                    // The batch is already persisted locally; re-notify the primary
-                                    // so HeaderWaiter cannot stay stuck if an earlier OthersBatch
-                                    // notification was missed or dropped.
-                                    if let Some(tx_primary) = &self.tx_primary {
-                                        let ack = WorkerPrimaryMessage::OthersBatch(digest, self.id);
-                                        let serialized = bincode::serialize(&ack)
-                                            .expect("Failed to serialize OthersBatch notification");
-                                        let _ = tx_primary.send(serialized).await;
+                                            // Add the digest to the waiter.
+                                            let deliver = digest.clone();
+                                            let (tx_cancel, rx_cancel) = channel(1);
+                                            let fut = Self::waiter(
+                                                digest.clone(),
+                                                self.store.clone(),
+                                                deliver,
+                                                rx_cancel,
+                                            );
+                                            waiting.push(fut);
+                                            self.pending.insert(digest, (self.round, tx_cancel, now));
+                                        }
                                     }
-                                    continue;
-                                },
+                                }
                                 Err(e) => {
                                     error!("{}", e);
-                                    continue;
                                 }
                             }
-
-                            // Add the digest to the waiter.
-                            let deliver = digest.clone();
-                            let (tx_cancel, rx_cancel) = channel(1);
-                            let fut = Self::waiter(digest.clone(), self.store.clone(), deliver, rx_cancel);
-                            waiting.push(fut);
-                            self.pending.insert(digest, (self.round, tx_cancel, now));
                         }
 
                         if missing.is_empty() {
