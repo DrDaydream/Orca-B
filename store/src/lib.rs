@@ -33,7 +33,6 @@ pub struct Store {
 
 const WORKER_STORE_CHANNEL_CAPACITY: usize = 100;
 const PRIMARY_STORE_CHANNEL_CAPACITY: usize = 200;
-const MAX_COALESCED_WRITES: usize = 64;
 
 impl Store {
     /// Test-only actor injection for controlling storage acknowledgements.
@@ -42,103 +41,41 @@ impl Store {
         Self { channel }
     }
 
-    /// Worker store uses default RocksDB options (Snappy + WAL, matching Bullshark)
-    /// and only increases background compaction/flush threads to 8.
+    /// Worker store uses RocksDB `open_default` and `tokio::spawn` with channel(100),
+    /// matching original Bullshark verbatim.
     pub fn new(path: &str) -> StoreResult<Self> {
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        options.set_max_background_jobs(8);
-        Self::spawn_blocking(
-            rocksdb::DB::open(&options, path)?,
-            rocksdb::WriteOptions::default(),
-            WORKER_STORE_CHANNEL_CAPACITY,
-            "worker-store",
-        )
+        Self::spawn_actor(rocksdb::DB::open_default(path)?, WORKER_STORE_CHANNEL_CAPACITY)
     }
 
-    /// Primary store keeps WAL and Snappy compression enabled while absorbing
-    /// flush bursts without stalling protocol progress or blocking Tokio threads.
+    /// Primary store uses RocksDB `open_default` and `tokio::spawn` with channel(200).
     pub fn new_primary(path: &str) -> StoreResult<Self> {
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        options.set_max_background_jobs(4);
-        options.set_write_buffer_size(128 * 1024 * 1024);
-        options.set_max_write_buffer_number(4);
-        options.set_level_zero_slowdown_writes_trigger(64);
-        options.set_level_zero_stop_writes_trigger(128);
-        options.set_level_compaction_dynamic_level_bytes(false);
-        options.set_compression_type(rocksdb::DBCompressionType::Snappy);
-        Self::spawn_blocking(
-            rocksdb::DB::open(&options, path)?,
-            rocksdb::WriteOptions::default(),
-            PRIMARY_STORE_CHANNEL_CAPACITY,
-            "primary-store",
-        )
+        Self::spawn_actor(rocksdb::DB::open_default(path)?, PRIMARY_STORE_CHANNEL_CAPACITY)
     }
 
-    fn spawn_blocking(
-        db: rocksdb::DB,
-        write_opts: rocksdb::WriteOptions,
-        channel_capacity: usize,
-        thread_name: &str,
-    ) -> StoreResult<Self> {
+    fn spawn_actor(db: rocksdb::DB, channel_capacity: usize) -> StoreResult<Self> {
         let mut obligations = ReadWaiters::new();
         let (tx, mut rx) = channel(channel_capacity);
-        std::thread::Builder::new()
-            .name(thread_name.into())
-            .spawn(move || {
-                let mut next_prune = Instant::now() + Duration::from_secs(1);
-                let mut pending_command: Option<StoreCommand> = None;
-                loop {
-                    let command = match pending_command.take() {
-                        Some(cmd) => cmd,
-                        None => match rx.blocking_recv() {
-                            Some(cmd) => cmd,
-                            None => break,
-                        },
-                    };
-                    if !obligations.is_empty() && Instant::now() >= next_prune {
-                        obligations.retain(|_, waiters| {
-                            waiters.retain(|waiter| !waiter.is_closed());
-                            !waiters.is_empty()
-                        });
-                        next_prune = Instant::now() + Duration::from_secs(1);
-                    }
-                    match command {
-                        StoreCommand::Write(key, value) => {
-                            let mut entries = vec![(key, value)];
-                            while entries.len() < MAX_COALESCED_WRITES {
-                                match rx.try_recv() {
-                                    Ok(StoreCommand::Write(k, v)) => entries.push((k, v)),
-                                    Ok(StoreCommand::WriteBatch(more)) => entries.extend(more),
-                                    Ok(other) => {
-                                        pending_command = Some(other);
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            Self::put_batch(&db, &mut obligations, entries, &write_opts);
-                        }
-                        StoreCommand::WriteBatch(mut entries) => {
-                            while entries.len() < MAX_COALESCED_WRITES {
-                                match rx.try_recv() {
-                                    Ok(StoreCommand::Write(k, v)) => entries.push((k, v)),
-                                    Ok(StoreCommand::WriteBatch(more)) => entries.extend(more),
-                                    Ok(other) => {
-                                        pending_command = Some(other);
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            Self::put_batch(&db, &mut obligations, entries, &write_opts);
-                        }
-                        other => Self::handle_non_write(&db, &mut obligations, other, &write_opts),
-                    }
+        tokio::spawn(async move {
+            let mut next_prune = Instant::now() + Duration::from_secs(1);
+            while let Some(command) = rx.recv().await {
+                if !obligations.is_empty() && Instant::now() >= next_prune {
+                    obligations.retain(|_, waiters| {
+                        waiters.retain(|waiter| !waiter.is_closed());
+                        !waiters.is_empty()
+                    });
+                    next_prune = Instant::now() + Duration::from_secs(1);
                 }
-            })
-            .expect("Failed to spawn primary store thread");
+                match command {
+                    StoreCommand::Write(key, value) => {
+                        Self::put(&db, &mut obligations, key, value);
+                    }
+                    StoreCommand::WriteBatch(entries) => {
+                        Self::put_batch(&db, &mut obligations, entries);
+                    }
+                    other => Self::handle_non_write(&db, &mut obligations, other),
+                }
+            }
+        });
         Ok(Self { channel: tx })
     }
 
@@ -146,7 +83,6 @@ impl Store {
         db: &rocksdb::DB,
         obligations: &mut ReadWaiters,
         command: StoreCommand,
-        write_opts: &rocksdb::WriteOptions,
     ) {
         match command {
             StoreCommand::WriteBatchIfAbsent(entries, sender) => {
@@ -163,7 +99,7 @@ impl Store {
                         }
                     }
                     if !inserted.is_empty() {
-                        db.write_opt(batch, write_opts)?;
+                        db.write(batch)?;
                     }
                     Ok(inserted)
                 })();
@@ -225,7 +161,6 @@ impl Store {
         db: &rocksdb::DB,
         obligations: &mut ReadWaiters,
         entries: Vec<(Key, Value)>,
-        write_opts: &rocksdb::WriteOptions,
     ) {
         if entries.is_empty() {
             return;
@@ -234,7 +169,7 @@ impl Store {
         for (key, value) in &entries {
             batch.put(key, value);
         }
-        if let Err(error) = db.write_opt(batch, write_opts) {
+        if let Err(error) = db.write(batch) {
             log::error!(
                 "RocksDB batch write failed in {}: {}",
                 db.path().display(),
@@ -250,20 +185,8 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
     fn put(db: &rocksdb::DB, obligations: &mut ReadWaiters, key: Key, value: Value) {
-        Self::put_with_options(db, obligations, key, value, &rocksdb::WriteOptions::default());
-    }
-
-    #[cfg(test)]
-    fn put_with_options(
-        db: &rocksdb::DB,
-        obligations: &mut ReadWaiters,
-        key: Key,
-        value: Value,
-        write_opts: &rocksdb::WriteOptions,
-    ) {
-        if let Err(error) = db.put_opt(&key, &value, write_opts) {
+        if let Err(error) = db.put(&key, &value) {
             log::error!(
                 "RocksDB write failed in {} for key {:?}: {}",
                 db.path().display(),

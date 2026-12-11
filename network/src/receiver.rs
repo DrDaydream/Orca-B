@@ -67,7 +67,6 @@ impl<Handler: MessageHandler> Receiver<Handler> {
                     continue;
                 }
             };
-            let _ = socket.set_nodelay(true);
             info!("Incoming connection established with {}", peer);
             Self::spawn_runner(socket, peer, self.handler.clone()).await;
         }
