@@ -35,16 +35,10 @@ pub type SerializedBatchDigestMessage = Vec<u8>;
 
 /// The message exchanged between workers.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename = "WorkerMessage")]
-pub enum WorkerMessageFrame<B> {
-    Batch(B),
+pub enum WorkerMessage {
+    Batch(Batch),
     BatchRequest(Vec<Digest>, /* origin */ PublicKey),
 }
-
-pub type WorkerMessage = WorkerMessageFrame<Batch>;
-// A receiver only classifies the frame. Borrow transaction bytes while checking
-// the batch so the processor can hash and store the original serialized frame.
-type ReceivedWorkerMessage<'a> = WorkerMessageFrame<Vec<&'a [u8]>>;
 
 pub struct Worker {
     /// The public key of this authority.
@@ -291,12 +285,12 @@ impl MessageHandler for WorkerReceiverHandler {
 
         // Deserialize and parse the message.
         match bincode::deserialize(&serialized) {
-            Ok(ReceivedWorkerMessage::Batch(..)) => self
+            Ok(WorkerMessage::Batch(..)) => self
                 .tx_processor
                 .send(serialized.to_vec())
                 .await
                 .expect("Failed to send batch"),
-            Ok(ReceivedWorkerMessage::BatchRequest(missing, requestor)) => self
+            Ok(WorkerMessage::BatchRequest(missing, requestor)) => self
                 .tx_helper
                 .send((missing, requestor))
                 .await
